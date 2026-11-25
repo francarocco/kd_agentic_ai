@@ -1,0 +1,21 @@
+# Paderborn nel codice del pilota: decisioni del ticket "Regimi e coppie di shift sui due dataset
+# aggiuntivi" (2026-11-22). Sostituisce [data] (solo le chiavi qui sotto) e [shifts] di pilot-config.toml.
+root = "Paderborn"
+
+[data]
+classes = ["N", "OR", "IR"]        # manca la sfera; KB (danno su entrambi gli anelli) esclusi
+fs_hz = 12800                      # decimazione intera da 64 kHz
+train_stride = 1024                # le misure sono molte: nessuna sovrapposizione neanche in addestramento
+skip_recordings = ["N15_M01_F10_KA08_2"]   # illeggibile all'origine
+# split per misura (1-20) dentro un cuscinetto e un regime
+source_measures = { train = [1, 12], val = [13, 16], test = [17, 20] }
+target_measures = { adapt = [1, 10], test = [11, 20] }   # mai valutare su una misura usata per adattare
+
+[shifts]
+regime = { base = "N15_M07_F10", others = ["N09_M07_F10", "N15_M01_F10", "N15_M07_F04"] }   # e ritorno
+# Lessmeier et al. 2016, tabella 8, nel regime base
+origin = { source = ["K002", "KA01", "KA05", "KA07", "KI01", "KI05", "KI07"], target = ["K001", "KA04", "KA15", "KA16", "KA22", "KA30", "KI14", "KI16", "KI17", "KI18", "KI21"] }
+# Lessmeier et al. 2016, tabella 10: cinque per classe, il seed ne estrae n_source per il sorgente
+unseen = { n_source = 3, pool = ["K001", "K002", "K003", "K004", "K005", "KA04", "KA15", "KA16", "KA22", "KA30", "KI04", "KI14", "KI16", "KI18", "KI21"] }
+# intervento sul sensore, simulato (dichiarato): i due livelli che su CWRU chiedono il gateway, piu' uno debole
+sensing = { noise_snr_db = [6, 0], resample_hz = [8000] }
