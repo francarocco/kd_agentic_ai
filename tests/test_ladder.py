@@ -1,0 +1,36 @@
+"""Controlli sintetici della scala: regola SA-Entropy4 uguale a quella di sa_entropy, spazio delle ricette."""
+from pathlib import Path
+import sys
+import unittest
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cwru'))
+import ladder as L
+import rung4 as R
+import sa_entropy as S
+
+
+class LadderTests(unittest.TestCase):
+    def test_sa_select_matches_sa_entropy(self):
+        torch.manual_seed(0)
+        t, s = L.Net(1.0).train(False), L.Net(0.5).train(False)
+        Xp, Xl, yl = torch.randn(64, 1, L.WIN), torch.randn(20, 1, L.WIN), torch.arange(20) % len(L.CLASSES)
+        mine = L.sa_select(t, s, Xp, Xl, yl)
+        n = lambda m: sum(p.numel() for p in m.parameters())
+        with torch.no_grad():
+            ref = S.select(t(Xp), L.accuracy(t(Xl), yl), L.accuracy(s(Xl), yl), n(s) / n(t))
+        for k in ('beta', 'temperature'):
+            self.assertAlmostEqual(mine[k], ref[k])
+
+    def test_recipe_space(self):
+        self.assertEqual(len(R.RECIPES), len(R.INDEX))
+        fixed = R.rung3_recipe('n6_cpu')
+        self.assertEqual(fixed['kd'], 'sa_wo')
+        self.assertIn(R.rid(fixed), R.INDEX)
+        # con sorgente le leve del teacher senza sorgente non contano: stessa ricetta
+        self.assertEqual(R.rid(dict(fixed, kd='sa_w', teacher_layers='head', teacher_epochs=10)), R.rid(dict(fixed, kd='sa_w')))
+
+
+if __name__ == '__main__':
+    unittest.main()
