@@ -1,14 +1,9 @@
-# HUST di Hanoi nel codice del pilota: decisioni del ticket "Regimi e coppie di shift sui due dataset
-# aggiuntivi" (2026-11-22). Sostituisce [data] (solo le chiavi qui sotto) e [shifts] di pilot-config.toml.
 root = "HUST"
 
 [data]
-classes = ["N", "I", "B", "O"]     # stati combinati esclusi
-fs_hz = 12800                      # decimazione intera da 51,2 kHz
-models = [6205, 6206, 6207, 6208]  # il 6204 non ha la sfera
+classes = ["N", "I", "B", "O"]
+fs_hz = 12800
+models = [6205, 6206, 6207, 6208]
 
 [shifts]
-load_w = [[0, 400], [400, 0]]      # stessi cuscinetti; il carico porta con se' un calo di velocita' dell'8%
-model = { A = [6205, 6206], B = [6207, 6208] }   # A -> B e ritorno, tutti i carichi insieme
-# intervento sul sensore, simulato (dichiarato): i due livelli che su CWRU chiedono il gateway, piu' uno debole
-sensing = { noise_snr_db = [6, 0], resample_hz = [8000] }
+load_w = [[0, 400], [400, 0]]

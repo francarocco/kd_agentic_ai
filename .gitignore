@@ -8,3 +8,10 @@ runs/
 .pytest_cache/
 *.egg-info/
 logs/
+
+# Dataset archives, prepared caches and runtime images
+*.npz
+*.mat
+*.rar
+*.zip
+*.sif

@@ -3,7 +3,7 @@
 Usage: python3 cwru_download.py <dest_dir>
 Writes <dest_dir>/<set>/<label>__<id>.mat, manifest.csv and SHA256SUMS. Re-runs skip existing files.
 """
-import csv, hashlib, html, re, sys, time, urllib.request
+import csv, hashlib, html, http.client, os, re, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 BASE = "https://engineering.case.edu/bearingdatacenter/"
@@ -24,6 +24,74 @@ def get(url):
             print(f"retry {attempt + 1} {url}: {e}", flush=True)
             time.sleep(5 * (attempt + 1))
     raise RuntimeError(f"giving up on {url}")
+
+
+def download_mat(url, out, attempts=20):
+    """Keep partial transfers and resume them when the server supports Range.
+
+    A server that ignores Range restarts the partial file, never appends a second
+    copy. Only a complete response with a MATLAB signature becomes a final file.
+    """
+    partial = out.with_name(out.name + '.part')
+
+    def publish():
+        with partial.open('rb') as handle:
+            if handle.read(6) != b'MATLAB':
+                raise ValueError(f'{url} is not a MAT file; retained {partial} for inspection')
+        os.link(partial, out)  # never replace an existing completed download
+        partial.unlink()
+
+    for attempt in range(attempts):
+        start = partial.stat().st_size if partial.exists() else 0
+        headers = dict(UA)
+        if start:
+            headers['Range'] = f'bytes={start}-'
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as response:
+                status = response.status
+                mode = 'wb'
+                if status == 206:
+                    match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
+                    if not match or int(match[1]) != start:
+                        raise ValueError('Server returned an inconsistent Content-Range')
+                    total = int(match[3])
+                    mode = 'ab'
+                elif status == 200:
+                    length = response.headers.get('Content-Length')
+                    if length is None:
+                        raise ValueError('Missing Content-Length: cannot verify download completeness')
+                    total = int(length)
+                    if start:
+                        print(f'Server ignored Range; restarting {out.name}', flush=True)
+                else:
+                    raise ValueError(f'Unexpected HTTP status {status}')
+                with partial.open(mode) as handle:
+                    while True:
+                        try:
+                            block = response.read(256 << 10)
+                        except http.client.IncompleteRead as exc:
+                            handle.write(exc.partial)
+                            raise
+                        if not block:
+                            break
+                        handle.write(block)
+                if partial.stat().st_size != total:
+                    raise IOError(f'Incomplete transfer: {partial.stat().st_size}/{total} bytes')
+                publish()
+                return
+        except Exception as exc:
+            # A job interrupted after receiving all bytes may resume with Range
+            # at EOF. Accept that only when the server confirms the exact size.
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 416:
+                match = re.fullmatch(r'bytes \*/(\d+)', exc.headers.get('Content-Range', ''))
+                if match and start == int(match[1]):
+                    publish()
+                    return
+            print(f'retry {attempt + 1}/{attempts} {url}: {exc}; partial bytes '
+                  f'{partial.stat().st_size if partial.exists() else 0}', flush=True)
+            if attempt + 1 < attempts:
+                time.sleep(min(30, 5 * (attempt + 1)))
+    raise RuntimeError(f'giving up on {url}; partial download retained at {partial}')
 
 
 def parse_label(label):
@@ -49,9 +117,7 @@ def main(dest):
             out = dest / set_name / f"{label.replace('@', 'at')}__{file_id}.mat"
             out.parent.mkdir(parents=True, exist_ok=True)
             if not out.exists():
-                data = get(url)
-                assert data[:6] == b"MATLAB", f"{url} is not a MAT file"
-                out.write_bytes(data)
+                download_mat(url, out)
                 time.sleep(0.3)  # be polite to the university server
             sha = hashlib.sha256(out.read_bytes()).hexdigest()
             rows.append([set_name, label, file_id, cls, diam, pos, load, fs, loc,

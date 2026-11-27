@@ -1,195 +1,173 @@
-"""Shift delle etichette alla Wu et al. (NeurIPS 2021) sopra le modalita' operative dei dataset.
-
-Eventi: ogni cambio di modalita' operativa disponibile (CWRU carico, HUST carico, Paderborn velocita',
-coppia, forza) piu' "nessun_evento" (stesso regime del sorgente: shift delle sole etichette).
-Miscele: una classe dominante con frazione f (0,55 come nel paper, e 0,85), le altre in parti uguali.
-Andamenti, a fasi (in ogni fase il nodo raccoglie 64 finestre con la miscela della fase):
-  costante   4 fasi con la miscela q1
-  graduale   5 fasi da q1 a q2 per interpolazione lineare
-  periodico  6 fasi che alternano q1 e q2
-Strategie, applicate a ogni fase:
-  nessuno          modello del sorgente
-  ripeso           uscite ripesate con la stima di p(y) della fase (matrice di confusione del sorgente)
-  ripeso_storia    come sopra, con la media delle stime di tutte le fasi viste
-  nodo_g1          riallineamento di ogni convoluzione sulle 64 finestre
-  nodo_g1_ripeso   gradino 1 e poi ripesatura
-  nodo_g2          gradino 1 piu' testa riaddestrata sulle etichette (K per classe presente)
-  gateway_pari     rete riaddestrata con dati sorgente e con finestre ed etichette della sola fase
-                   corrente: stesse etichette del gradino 2
-  gateway          rete riaddestrata con dati sorgente ed etichette di tutte le fasi viste
-  gateway_e4       gradino 3 della campagna, senza dati sorgente: teacher riallineato sulle 64 finestre
-                   della fase e rifinito sulle sue etichette, poi student distillato con le regole
-                   entropy4 (per la rete piena: il teacher stesso). Stesse etichette del gradino 2
-  gateway_e4_src   come gateway_e4, con i dati sorgente: il teacher e' la rete piena di gateway_pari e lo
-                   student si distilla con 64 finestre sorgente etichettate in ogni batch. L'accuratezza
-                   per le regole e' quella della rete piena del sorgente sulle etichette, prima di adattarla
-Misure, medie sulle fasi: accuratezza sullo stream (richiami per classe pesati con la miscela della
-fase: il protocollo del paper) e macro-F1 su tutte le classi (il nostro).
-
-Uso, da kd_agentic_ai:  [PILOT_DATASET=...] [UDTL_DIR=...] python3 cwru/labelshift.py run|table
-"""
-import copy, json, os, sys
-from collections import defaultdict
+"""Fresh-checkout industrial campaign. Teacher with/without source; students always source-based."""
+import argparse
 from concurrent.futures import ProcessPoolExecutor
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+if os.environ.get('PILOT_DATASET','cwru') in ('hust','paderborn'):
+    import extra
+import pilot as P
+import sa_entropy as S
+from checkpoint_io import save_once
 
-import udtl as U
-P = U.P
-NAME = os.environ.get("PILOT_DATASET", "cwru")
-NETS, K, FRACS, N = ("a0.5_distilled", "full"), 5, (0.55, 0.85), P.CFG["rung1"]["target_windows"]
-STRATS = ("nessuno", "ripeso", "ripeso_storia", "nodo_g1", "nodo_g1_ripeso", "nodo_g2", "gateway_pari", "gateway", "gateway_e4", "gateway_e4_src")
-PROCS = {"costante": [0, 0, 0, 0], "graduale": [0, .25, .5, .75, 1], "periodico": [0, 1, 0, 1, 0, 1]}
+NAME=os.environ.get('PILOT_DATASET','cwru')
+PROCESSES={'costante':[0,0,0,0],'graduale':[0,.25,.5,.75,1],'periodico':[0,1,0,1,0,1]}
 
 
 def mode_pairs(source):
-    s = P.SOURCES[source]
-    if NAME == "cwru":
-        out = [(f"load_{s['load']}to{b}", dict(s, load=b), None) for b in (1, 2, 3) if b != s["load"]] if "load" in s else []
-    elif NAME == "hust":
-        out = [(f"load_{s['load_w']}to{b}", dict(s, load_w=b), None) for b in (0, 200, 400) if b != s["load_w"]] if s["kind"] == "load" else []
-    else:
-        out = [p for p in P.pairs_for(source) if p[0].startswith("regime_")]
-    return out + [("nessun_evento", None, None)] if out else []
+    spec=P.SOURCES[source]
+    if NAME=='cwru':return [(f"load_{spec['load']}to{b}",dict(spec,load=b),None) for b in (1,2,3) if b!=spec['load']]
+    if NAME=='hust':return [(f"load_{spec['load_w']}to{b}",dict(spec,load_w=b),None) for b in (0,200,400) if b!=spec['load_w']]
+    return P.pairs_for(source)
 
 
-def draw(ya, q, g):
-    idx = [torch.where(ya == c)[0] for c in range(len(q))]
-    return torch.cat([i[torch.randperm(len(i), generator=g)[:int(round(float(w) * N))]] for i, w in zip(idx, q)])
+def draw(labels,q,g):
+    indices=[torch.where(labels==c)[0] for c in range(len(q))]
+    return torch.cat([a[torch.randperm(len(a),generator=g)[:int(round(float(w)*P.CFG['campaign']['target_windows']))]] for a,w in zip(indices,q)])
 
 
-def prior(logits, conf):
-    """Stima di p(y) dalle predizioni (inversione della matrice di confusione del sorgente)."""
-    C = conf.shape[0]
-    mu = torch.bincount(logits.argmax(1), minlength=C).double() / len(logits)
-    q = torch.linalg.lstsq(conf.T, mu[:, None]).solution[:, 0].clamp_min(0)
-    return (q / q.sum() if q.sum() > 0 else torch.full((C,), 1 / C, dtype=torch.double)).float()
+def campaign():
+    import scipy
+    files=[P.HERE/name for name in ('pilot.py','extra.py','udtl.py','sa_entropy.py','labelshift.py','checkpoint_io.py')]
+    files+=[P.ROOT/'kd_agentic_ai/rules.py',P.CFG_PATH]
+    files+=sorted((P.HERE/'datasets').glob('*.py'))+sorted((P.HERE/'datasets').glob('*.toml'))
+    env=dict(dataset=NAME,torch=str(torch.__version__),numpy=np.__version__,scipy=scipy.__version__,source_data_root=str(P.DATA),extra_data_root=os.environ.get('EXTRA_ROOT'))
+    marker=P.DATA/'manifest.csv' if NAME=='cwru' else extra.CACHE.with_suffix('.json')
+    env['data_manifest_sha256']=hashlib.sha256(marker.read_bytes()).hexdigest() if marker.exists() else None
+    if NAME!='cwru' and extra.CACHE.exists():
+        stat=extra.CACHE.stat();env['prepared_cache_signature']=[stat.st_size,stat.st_mtime_ns]
+    science=hashlib.sha256(b''.join(f.read_bytes() for f in files)+json.dumps(dict(config=P.CFG,environment=env),sort_keys=True).encode()).hexdigest()
+    root=Path(os.environ.get('SA_OUTPUT_ROOT',P.ROOT/'runs'))/NAME/('sa-'+science[:12])
+    return root,science,env
 
 
-def score(logits, y, q):
-    pred, C = logits.argmax(1), len(q)
-    rec = torch.tensor([float((pred[y == c] == c).float().mean()) if (y == c).any() else 0.0 for c in range(C)])
-    return float((rec * q).sum()), P.macro_f1(pred, y)
+def case_name(ctx):return f"{ctx['source']}_s{ctx['seed']}_{ctx['pair']}_{ctx['frac']}_{ctx['process']}_p{ctx['phase']}"
 
 
-def distill_src(student, teacher, Xs, ys, Xp, Xl, yl, beta, tau, seed):
-    """P.distill_on_target con 64 finestre sorgente etichettate in ogni batch, nel termine supervisionato."""
-    m = copy.deepcopy(student)
-    opt = torch.optim.Adam(m.parameters(), lr=P.LR)
-    g = torch.Generator().manual_seed(seed)
-    with torch.no_grad():
-        zt = teacher(Xp)
-    for _ in range(P.R3_EPOCHS):
-        m.train(True)
-        perm = torch.randperm(len(Xp), generator=g)
-        for i in range(0, len(perm), 32):
-            b, bs = perm[i:i + 32], torch.randint(len(Xs), (64,), generator=g)
-            out = m(torch.cat([Xp[b], Xl, Xs[bs]]))
-            ld = F.kl_div(F.log_softmax(out[:len(b)] / tau, 1), F.softmax(zt[b] / tau, 1), reduction="batchmean") * tau * tau
-            loss = (1 - beta) * F.cross_entropy(out[len(b):], torch.cat([yl, ys[bs]])) + beta * ld
-            opt.zero_grad(); loss.backward(); opt.step()
-    return m.train(False)
+def task(args):
+    S.require_slurm();source,seed,options=args;torch.set_num_threads(1);root=Path(options['root']);science=options['science'];records=[]
+    bundle=S.source_bundle(source,seed,root,science);S.restore_rng(bundle['rng'])
+    student=P.Net(.5);student.load_state_dict(bundle['student']);student.eval();tests={};initial_source=None
+    a,b=[int(x) for x in np.random.default_rng(seed).permutation(len(P.CLASSES))[:2]]
+    for pair,spec,pert in mode_pairs(source):
+        target=P.target_data(bundle['recs'],spec,pert,seed,bundle['fs']);xa=P.tens(target['adapt'][0],bundle['mu'],bundle['sd']);ya=torch.from_numpy(target['adapt'][1])
+        tests[pair]=(P.tens(target['test'][0],bundle['mu'],bundle['sd']),torch.from_numpy(target['test'][1]))
+        tests['source']=(P.tens(bundle['partitions']['test'][0],bundle['mu'],bundle['sd']),torch.from_numpy(bundle['partitions']['test'][1]))
+        for frac in P.CFG['campaign']['dominant_fractions']:
+            def mix(dom):return torch.tensor([frac if k==dom else (1-frac)/(len(P.CLASSES)-1) for k in range(len(P.CLASSES))])
+            for process,lambdas in PROCESSES.items():
+                g=torch.Generator().manual_seed(seed)
+                for phase,lam in enumerate(lambdas):
+                    q=(1-lam)*mix(a)+lam*mix(b);pool=draw(ya,q,g);lab=P.few_shot(ya[pool],P.CFG['campaign']['labels_per_class'],g)
+                    ctx=dict(dataset=NAME,source=source,seed=seed,pair=pair,frac=frac,process=process,phase=phase,phase_count=len(lambdas))
+                    name=case_name(ctx);snap=dict(xu=xa[pool],xl=xa[pool][lab],yl=ya[pool][lab],xs=bundle['data'][0],ys=bundle['data'][1],
+                                               pool_indices=pool,labeled_pool_indices=lab,labeled_adaptation_indices=pool[lab])
+                    sample_path=root/'cache'/f'{name}.pt'
+                    with S.lock(sample_path.with_suffix('.lock')):
+                        if sample_path.exists():
+                            saved=S.load(sample_path)
+                            if saved['context']!=ctx or saved['science']!=science or S.digest(saved['snapshot'])!=S.digest(snap):raise ValueError('Adaptation samples changed')
+                            common_rng=saved['initial_rng']
+                        else:
+                            common_rng=S.rng_state();save_once(sample_path,dict(context=ctx,science=science,snapshot=snap,initial_rng=common_rng),tensor=True)
+                    original=30*((len(pool)+31)//32);points=sorted({original,100,150,200,options['steps']})
+                    if original>200:raise ValueError('Original pool-pass endpoint exceeds initial 200-update campaign')
+                    for method in options['methods']:
+                        identity=dict(ctx,science=science,method=method);directory=root/'methods'/method/name
+                        with S.lock(directory/'phase.lock'):
+                            final_path=directory/f"metrics_{options['steps']:06d}.json"
+                            if final_path.exists():
+                                if not options['resume']:raise FileExistsError('Results exist: use --resume')
+                                saved=json.loads(final_path.read_text())
+                                if saved['identity']!=identity:raise ValueError('Completed result identity mismatch')
+                                records.append(str(final_path));continue
+                            if method=='gateway_pari':
+                                import udtl as U
+                                if options['steps']!=200:raise ValueError('gateway_pari is the original fixed 200-update baseline')
+                                final_cp=directory/'step_000200.pt'
+                                if final_cp.exists():
+                                    if not options['resume']:raise FileExistsError('Use --resume')
+                                    state=S.load(final_cp)
+                                    if state['identity']!=identity:raise ValueError('Baseline checkpoint mismatch')
+                                else:
+                                    clock=time.perf_counter();model=U.adapt(student,'none',*bundle['data'][:2],snap['xu'],snap['xl'],snap['yl'],seed)
+                                    state=dict(identity=identity,student=copy.deepcopy(model.state_dict()),snapshot=snap,completed_steps=200,runtime_seconds=time.perf_counter()-clock,
+                                               selection={'beta':0.,'temperature':None},teacher_seconds=0.,baseline_note='original separate source/target CE and fresh target permutation; interrupted phase restarts from S0')
+                                    save_once(final_cp,state,tensor=True)
+                            else:
+                                if not options['resume'] and list(directory.glob('step_*.pt')):raise FileExistsError('Use --resume')
+                                state,problems=S.latest(directory,identity) if options['resume'] else (None,[])
+                                if state is None:
+                                    teacher=None if method=='ce' else S.prepare_teacher(bundle,snap,method,root/'cache'/f'{name}_{method}.pt',identity)
+                                    opt=torch.optim.Adam(student.parameters(),lr=P.LR)
+                                    state=dict(identity=identity,student=copy.deepcopy(bundle['student']),optimizer=opt.state_dict(),scheduler=None,snapshot=snap,
+                                               selection=teacher['selection'] if teacher else {'beta':0.,'temperature':None},teacher_logits=teacher['logits'] if teacher else None,
+                                               teacher_state=teacher['teacher'] if teacher else None,teacher_seconds=teacher['adaptation_seconds'] if teacher else 0.,
+                                               rng=common_rng,batch_rng=torch.Generator().manual_seed(seed).get_state(),perm=torch.empty(0,dtype=torch.long),cursor=0,
+                                               completed_steps=0,runtime_seconds=0.,loss_components=[],recovery_problems=problems)
+                                    S.persist(directory,state)
+                            def evaluate(saved):
+                                nonlocal initial_source
+                                n=saved['completed_steps'];path=directory/f'metrics_{n:06d}.json'
+                                if path.exists():
+                                    row=json.loads(path.read_text())
+                                    if row['identity']!=identity or row['student_digest']!=S.digest(saved['student']):raise ValueError('Evaluation trajectory mismatch')
+                                    return
+                                with S.preserve_rng():
+                                    if initial_source is None:initial_source=S.frozen(student,*tests['source'])
+                                    model=copy.deepcopy(student);model.load_state_dict(saved['student']);model.eval()
+                                    source_score=S.frozen(model,*tests['source']);target_score=S.frozen(model,*tests[pair],q=q)
+                                row=dict(identity=identity,completed_steps=n,original_steps=original,target_f1=target_score['macro_f1'],source_f1=source_score['macro_f1'],
+                                         source_retention=source_score['macro_f1']-initial_source['macro_f1'],stream_accuracy=target_score['stream_accuracy'],
+                                         target_recall=target_score['recall'],class_names=list(P.CLASSES),selection=saved['selection'],student_runtime_seconds=saved['runtime_seconds'],
+                                         teacher_runtime_seconds=saved['teacher_seconds'],total_adaptation_seconds=saved['runtime_seconds']+saved['teacher_seconds'],
+                                         student_digest=S.digest(saved['student']),initial_student_digest=S.digest(bundle['student']),sample_digest=S.digest(snap),
+                                         split_digests={'source':source_score['split_digest'],'target':target_score['split_digest']},initial_rng_digest=S.digest(common_rng),
+                                         loss_component_means={k:float(np.mean([p[k] for p in saved['loss_components']])) if saved.get('loss_components') and saved['loss_components'][0][k] is not None else None for k in ('ce','kd_target','weighted_ce','weighted_kd')},
+                                         student_uses_source=True,teacher_uses_source=method=='sa-entropy-w',test_labels_used_for_selection=False)
+                                save_once(path,row)
+                            if method=='gateway_pari':evaluate(state)
+                            else:
+                                for point in points:
+                                    if point>state['completed_steps'] or (directory/f'metrics_{point:06d}.json').exists():continue
+                                    old,_=S.latest(directory,identity,exact=point)
+                                    if old is None:raise RuntimeError(f'Missing retained evaluation checkpoint at {point}')
+                                    with S.preserve_rng():evaluate(old)
+                                state=S.train_student(student,state,directory,options['steps'],points,P.CFG['campaign']['checkpoint_every'],evaluate)
+                            records.append(str(final_path))
+    save_once(root/'receipts'/f'{source}_s{seed}_{time.time_ns()}.json',dict(source=source,seed=seed,metrics=records,methods=options['methods']))
+    return source,seed,len(records)
 
 
-def run_task(args):
-    source, seed, outdir = args
-    torch.set_num_threads(1)
-    choices = json.loads((outdir / "kd_choices.json").read_text()) if P.COMPARE else {}
-    recs, d, mu, sd, fs, D, nets, _ = P.variants_for(source, seed, choices)
-    Xs, ys, C = D[0], D[1], len(P.CLASSES)
-    q0 = torch.bincount(ys, minlength=C).float() / len(ys)
-    calib = D[0][torch.randperm(len(D[0]), generator=torch.Generator().manual_seed(seed))[:512]]
-    a, b = [int(x) for x in np.random.default_rng(seed).permutation(C)[:2]]
-    rows = []
-    for pair, spec, pert in mode_pairs(source):
-        if spec is None:  # nessun evento: validazione e test del sorgente
-            Xa, ya = D[2], D[3]
-            Xt, yt = P.tens(d["test"][0], mu, sd), torch.from_numpy(d["test"][1])
-        else:
-            t = P.target_data(recs, spec, pert, seed, fs)
-            Xa, ya = P.tens(t["adapt"][0], mu, sd), torch.from_numpy(t["adapt"][1])
-            Xt, yt = P.tens(t["test"][0], mu, sd), torch.from_numpy(t["test"][1])
-        for name in NETS:
-            with torch.no_grad():
-                m0 = P.Folded(nets[name], calib, False)
-                pv = m0(D[2]).argmax(1)
-                conf = torch.stack([torch.bincount(pv[D[3] == c], minlength=C).double() / max(1, int((D[3] == c).sum())) for c in range(C)])
-                z0 = m0(Xt)
-            for frac in FRACS:
-                mix = lambda dom: torch.tensor([frac if c == dom else (1 - frac) / (C - 1) for c in range(C)])
-                for proc, lams in PROCS.items():
-                    g = torch.Generator().manual_seed(seed)
-                    hist, Xu_all, Xl_all, yl_all, res = [], [], [], [], defaultdict(list)
-                    for lam in lams:
-                        q = (1 - lam) * mix(a) + lam * mix(b)
-                        pool = draw(ya, q, g)
-                        xu, yu = Xa[pool], ya[pool]
-                        lab = P.few_shot(yu, K, g)
-                        Xl, yl = xu[lab], yu[lab]
-                        Xu_all.append(xu); Xl_all.append(Xl); yl_all.append(yl)
-                        with torch.no_grad():
-                            g1 = m0.recal_every_conv(xu)
-                            qh = prior(m0(xu), conf)
-                            hist.append(qh)
-                            z1 = g1(Xt)
-                            w = lambda p: torch.log(p / q0 + 1e-6)
-                            out = {"nessuno": z0, "ripeso": F.log_softmax(z0, 1) + w(qh), "ripeso_storia": F.log_softmax(z0, 1) + w(torch.stack(hist).mean(0)),
-                                   "nodo_g1": z1, "nodo_g1_ripeso": F.log_softmax(z1, 1) + w(prior(g1(xu), conf))}
-                        m2 = g1.retrain_head(Xl, yl, seed)
-                        gw = U.adapt(nets[name], "none", Xs, ys, torch.cat(Xu_all), torch.cat(Xl_all), torch.cat(yl_all), seed)
-                        gp = U.adapt(nets[name], "none", Xs, ys, xu, Xl, yl, seed)
-                        ge, acc, _ = P.adapt_teacher(nets["full"], xu, Xl, yl, seed)
-                        if name != "full":  # stesse chiamate di pilot.run_task
-                            sel = P.entropy4_select(ge, float(name.split("_")[0][1:]), xu, None, acc=acc)
-                            ge = P.distill_on_target(nets[name], ge, xu, Xl, yl, sel["beta"], sel["temperature"], seed)
-                        gs = U.adapt(nets["full"], "none", Xs, ys, xu, Xl, yl, seed)
-                        if name != "full":
-                            with torch.no_grad():
-                                acc0 = float(P.accuracy(nets["full"](Xl), yl))
-                            sel = P.entropy4_select(gs, float(name.split("_")[0][1:]), xu, None, acc=acc0)
-                            gs = distill_src(nets[name], gs, Xs, ys, xu, Xl, yl, sel["beta"], sel["temperature"], seed)
-                        with torch.no_grad():
-                            out["gateway_e4_src"] = gs(Xt)
-                            out["nodo_g2"], out["gateway"], out["gateway_pari"], out["gateway_e4"] = m2(Xt), gw(Xt), gp(Xt), ge(Xt)
-                        for s, z in out.items():
-                            res[s].append(score(z, yt, q))
-                    for s, v in res.items():
-                        rows.append({"source": source, "seed": seed, "pair": pair, "net": name, "frac": frac, "process": proc, "strategy": s,
-                                     "stream_acc": float(np.mean([x[0] for x in v])), "f1": float(np.mean([x[1] for x in v])), "phases": v})
-    (outdir / f"labelshift_{source}_s{seed}.json").write_text(json.dumps(rows))
-    return source, seed, len(rows)
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('run',));parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--methods',nargs='+',choices=S.METHODS,default=P.CFG['campaign']['methods']);parser.add_argument('--baselines',action='store_true')
+    parser.add_argument('--seeds',type=int,nargs='+',default=P.CFG['campaign']['seeds']);parser.add_argument('--steps',type=int,default=P.CFG['campaign']['student_steps'])
+    args=parser.parse_args(argv);S.require_slurm()
+    if NAME not in ('cwru','hust','paderborn') or min(args.seeds)<0 or args.steps<200:parser.error('Use supported dataset, nonnegative seeds and >=200 total updates')
+    methods=list(dict.fromkeys(args.methods+(['ce','gateway_pari'] if args.baselines else [])))
+    if 'gateway_pari' in methods and args.steps!=200:parser.error('gateway_pari retains its original fixed 200-update protocol')
+    root,science,env=campaign();root.mkdir(parents=True,exist_ok=True)
+    manifest=dict(science=science,dataset=NAME,config=P.CFG,environment=env,sources={s:[p[0] for p in mode_pairs(s)] for s in P.SOURCES},processes=PROCESSES,
+                  source_protocol='30 epochs supervised teacher, 30 epochs original Entropy4 KD student; source validation selection only',
+                  methods={'sa-entropy-w':'with-source teacher; source-based student','sa-entropy-wo':'target-only teacher; source-based student','ce':'pooled CE matched no-KD control','gateway_pari':'original direct supervised baseline; different loss/batches'})
+    with S.lock(root/'manifest.lock'):
+        path=root/'manifest.json'
+        if path.exists():
+            if not args.resume:raise FileExistsError(f'{root}: use --resume')
+            if json.loads(path.read_text())!=manifest:raise ValueError('Campaign manifest changed')
+        else:save_once(path,manifest)
+    options=dict(root=str(root),science=science,methods=methods,steps=args.steps,resume=args.resume)
+    tasks=[(source,seed,options) for source in P.SOURCES for seed in sorted(set(args.seeds))]
+    with ProcessPoolExecutor(min(len(tasks),int(os.environ.get('SLURM_CPUS_PER_TASK',7)))) as executor:
+        for source,seed,count in executor.map(task,tasks):print('done',NAME,source,seed,count,flush=True)
+    print('Campaign:',root,flush=True);return 0
 
 
-def table(out):
-    rows = [r for p in sorted(out.glob("labelshift_*.json")) for r in json.loads(p.read_text()) if r["net"] == NETS[0]]
-    m = lambda v: f"{100 * np.mean(v):.1f}" if v else "-"
-    head = "| " + " | ".join(STRATS) + " |\n|" + "---|" * (len(STRATS) + 3)
-    for metric, label in (("f1", "macro-F1 su tutte le classi"), ("stream_acc", "accuratezza sullo stream sbilanciato")):
-        print(f"\n### {NAME}: {label}, rete a0.5 distillata FP32, K = {K}, {len(rows)} righe\n")
-        print("| Evento | Classe dominante | Andamento " + head)
-        for ev, sel in (("nessun evento", lambda r: r["pair"] == "nessun_evento"), ("cambio di modalita'", lambda r: r["pair"] != "nessun_evento")):
-            for frac in FRACS:
-                for proc in PROCS:
-                    R = [r for r in rows if sel(r) and r["frac"] == frac and r["process"] == proc]
-                    print(f"| {ev} | {int(frac * 100)}% | {proc} | " + " | ".join(m([r[metric] for r in R if r["strategy"] == s]) for s in STRATS) + " |")
-    print("\n| Coppia (macro-F1, 85%, periodico) | " + " | ".join(STRATS) + " |\n|" + "---|" * (len(STRATS) + 1))
-    for p in sorted({r["pair"] for r in rows}):
-        R = [r for r in rows if r["pair"] == p and r["frac"] == 0.85 and r["process"] == "periodico"]
-        print(f"| {p} | " + " | ".join(m([r["f1"] for r in R if r["strategy"] == s]) for s in STRATS) + " |")
-
-
-def main(cmd):
-    out = U.campaign_dir()
-    if cmd == "run":
-        srcs = [s for s in P.SOURCES if mode_pairs(s) and s in os.environ.get("LS_SOURCES", s)]
-        with ProcessPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", 7))) as ex:
-            for s, seed, n in ex.map(run_task, [(s, seed, out) for s in srcs for seed in P.seeds()]):
-                print("fatto", s, seed, n, flush=True)
-    table(out)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+if __name__=='__main__':raise SystemExit(main())

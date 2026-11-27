@@ -1,17 +1,17 @@
 """Scarica HUST (Hanoi) e Paderborn (KAt) dalle fonti ufficiali. Solo libreria standard.
 
 Uso: python3 download.py hust <dest>        # 99 .mat da Mendeley Data, sha256 verificato
-     python3 download.py paderborn <dest>   # 32 archivi .rar dal server KAt (NON PROVATO: 503)
+     python3 download.py paderborn <dest>   # 32 archivi .rar dal server KAt (indice ufficiale verificato; trasferimento su Slurm)
 Scrive i file in <dest> e SHA256SUMS. I file gia' presenti e integri si saltano.
 """
-import hashlib, json, sys, time, urllib.request
+import hashlib, http.client, json, os, sys, time, urllib.request
 from pathlib import Path
 
 UA = {"User-Agent": "Mozilla/5.0"}
 # HUST Hanoi, DOI 10.17632/cbv7jyx4p9.3 (CC BY 4.0). La cartella e' quella dei .mat nella versione 3.
 HUST_LIST = ("https://data.mendeley.com/public-api/datasets/cbv7jyx4p9/files"
              "?folder_id=72793f17-cac2-4cc6-ac18-2b047e0d45f8&version=3")
-# Paderborn (CC BY-NC 4.0): un archivio per cuscinetto. Nome <cuscinetto>.rar non verificato sul server.
+# Paderborn (CC BY-NC 4.0): un archivio per cuscinetto. Nomi <cuscinetto>.rar verificati nell’indice ufficiale il 26 novembre 2026.
 KAT_BASE = "https://groups.uni-paderborn.de/kat/BearingDataCenter/"
 KAT_BEARINGS = ("K001 K002 K003 K004 K005 K006 "
                 "KA01 KA03 KA05 KA06 KA07 KA08 KA09 KI01 KI03 KI05 KI07 KI08 "
@@ -36,6 +36,41 @@ def sha256(path):
     return h.hexdigest()
 
 
+CHUNK_BYTES = 1 << 20
+
+
+def download_file(url, out, want=None, attempts=8):
+    """Stream bounded writes; retry network/filesystem failures before publication."""
+    partial = out.with_name(out.name + '.part')
+    for attempt in range(attempts):
+        try:
+            digest, prefix, count = hashlib.sha256(), b'', 0
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as response:
+                length = response.headers.get('Content-Length')
+                with partial.open('wb') as handle:
+                    while True:
+                        block = response.read(CHUNK_BYTES)
+                        if not block:
+                            break
+                        handle.write(block)
+                        digest.update(block)
+                        prefix += block[:max(0, 4 - len(prefix))]
+                        count += len(block)
+            if length is not None and count != int(length):
+                raise IOError(f'Incomplete transfer: {count}/{length} bytes')
+            if want and digest.hexdigest() != want:
+                raise ValueError(f'{out.name}: sha256 {digest.hexdigest()} differs from {want}')
+            if not want and prefix != b'Rar!':
+                raise ValueError(f'{out.name}: response is not a RAR archive')
+            os.replace(partial, out)
+            return
+        except (OSError, http.client.IncompleteRead) as exc:
+            print(f'retry {attempt + 1}/{attempts} {url}: {exc}; completed files retained', flush=True)
+            if attempt + 1 == attempts:
+                raise RuntimeError(f'Download/write failed: {url}; partial retained at {partial}') from exc
+            time.sleep(min(30, 5 * (attempt + 1)))
+
+
 def fetch(items, dest):
     """items: (nome, url, sha256 atteso o None). Scrive anche SHA256SUMS."""
     dest = Path(dest)
@@ -44,12 +79,7 @@ def fetch(items, dest):
     for name, url, want in items:
         out = dest / name
         if not out.exists() or (want and sha256(out) != want):
-            data = get(url)
-            got = hashlib.sha256(data).hexdigest()
-            assert not want or got == want, f"{name}: sha256 {got} diverso da {want}"
-            # senza hash atteso, almeno non salvare una pagina d'errore al posto dell'archivio
-            assert want or data[:4] == b"Rar!", f"{name}: non e' un archivio RAR"
-            out.write_bytes(data)
+            download_file(url, out, want)
             time.sleep(0.3)
         sums.append(f"{sha256(out)}  {name}\n")
         print(name, out.stat().st_size, flush=True)

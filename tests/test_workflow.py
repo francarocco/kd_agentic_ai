@@ -1,6 +1,7 @@
 """Offline checks: rules, split integrity, frozen teacher, and both workflows."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -78,6 +79,7 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'split'):
                     data_loaders(config, False, False)
 
+    @unittest.skipIf(os.environ.get('KD_NONTRAINING_TESTS') == '1', 'Training disabled for static validation')
     def test_distillation_updates_student_only(self):
         teacher = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.BatchNorm1d(8), torch.nn.Linear(8, 10))
         student = torch.nn.Linear(4, 10)
@@ -91,6 +93,7 @@ class WorkflowTests(unittest.TestCase):
         for key, value in teacher.state_dict().items():
             self.assertTrue(torch.equal(before[key], value), key)
 
+    @unittest.skipIf(os.environ.get('KD_NONTRAINING_TESTS') == '1', 'Training disabled for static validation')
     def test_two_stage_workflow_and_mismatched_teacher(self):
         with tempfile.TemporaryDirectory() as directory:
             config = read_config(ROOT / 'configs/cifar10.yaml')

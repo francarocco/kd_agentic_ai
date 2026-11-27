@@ -1,94 +1,24 @@
-# Configurazione del pilota. Unica fonte delle scelte dei ticket 02 e 03:
-# il codice del pilota legge questo file e non contiene valori fissi.
-# Per cambiare una scelta si modifica qui e si rilancia; il file entra nell'hash della campagna.
-
 [data]
-set = "12k_DE"            # set di guasti usato come base
-channel = "DE"            # accelerometro del regime sorgente
+set = "12k_DE"
+channel = "DE"
 classes = ["N", "IR", "B", "OR"]
-or_position = "6"         # posizione del difetto sull'anello esterno
+or_position = "6"
 diameters_mils = [7, 14, 21]
 loads_hp = [0, 1, 2, 3]
 fs_hz = 12000
 window = 1024
-train_stride = 256        # validazione, test e stream: nessuna sovrapposizione
-split = [0.6, 0.2, 0.2]   # blocchi contigui: addestramento, validazione, test
-split_gap_windows = 1     # finestre scartate fra un blocco e l'altro
-normalization = "source"  # media e deviazione fisse del regime sorgente
+train_stride = 256
+split = [0.6, 0.2, 0.2]
+split_gap_windows = 1
+normalization = "source"
 
-[shifts]                  # coppie sorgente -> target del pilota
-load = [[1, 3], [3, 1]]   # non 0: il file sano a 0 HP ha solo 59 finestre
-severity = [[7, 21], [21, 7]]
-noise_snr_db = [6, 0]
-adc_bits = [8, 6]
-resample_hz = [8000]
-sensor_position = [["DE", "FE"]]
-other_bearing = { set = "12k_FE", channel = "DE", diameters_mils = [7] }
-
-[target_data]
-# file target mai visti dal sorgente: si usa tutto il file; altrimenti solo il blocco finale
-whole_file = ["load", "severity", "other_bearing"]
-final_block = ["noise_snr_db", "adc_bits", "resample_hz", "sensor_position"]
-
-[stream]
-pre_windows = 64
-post_windows = 256        # l'area sotto la curva e' l'accuratezza media su queste
-curve_block = 32
-clock = "true_shift"      # non dalla rilevazione
-# Gradino 0: detector su una statistica per finestra (scarto delle feature dal sorgente), in unita'
-# di deviazione standard del sorgente. Le finestre di test del sorgente si dividono in tre: riferimento
-# del detector, taratura della soglia, tratto prima dello shift. Soglia = quantile dei massimi della
-# statistica su stream di solo sorgente estratti dalla parte di taratura (mai dal target).
-detectors = ["ph", "ks", "psi", "ph+ks"]   # "a+b": scatta al primo dei due, falsi allarmi divisi fra i due
-detector = "ph"           # quello che da' il tempo di rilevazione alle regole
-ph_delta = 0.5
-ks_window = 32
-ks_step = 8               # il test si ripete ogni tante finestre
-psi_window = 32
-psi_bins = 10
-false_alarm_per_stream = 0.01
-calibration_streams = 200
-gateway_latency_windows = 0   # da misurare sulla Jetson (ticket 33); 0 = aggiornamento immediato
-
-[criteria]                # fissati il 2026-11-20, prima dei risultati: non cambiare dopo
-metric = "accuracy"       # macro-F1 riportata accanto
-recovery_gap_points = 5   # intervallo al 95% del divario dal riferimento del gateway sotto questo
-go_gap_mean_points = 10   # divario residuo medio dopo il miglior gradino 1
-go_gap_ci_low_points = 5  # estremo inferiore dell'intervallo
-h2_origin_diff_points = 5
-bootstrap = "block_by_recording"
-ci = 0.95
-seeds_pilot = 5
-seeds_campaign = 10
-plot_reference_accuracy = 0.95
-
-[labels]                  # gradino 2, e le stesse per il gradino 3
-source = "simulated_operator"
-per_class = [1, 5, 10, 20]  # asse dell'esperimento; 20 esaurisce quasi il pool di 64 finestre
-per_class_main = 5        # valore usato nella mappa dei gradini
-pool_windows = 64         # finestre dopo la rilevazione da cui si estraggono
-delay_windows = 64        # dopo la rilevazione, prima che siano utilizzabili
-shared_with_gateway = true
-head_hparams_from = "source_validation"
+[shifts]
+load = [[1, 3], [3, 1]]
 
 [model]
-# backbone: [canali a alpha = 1, kernel, passo]; ogni strato e' conv + batch norm + ReLU
 layers = [[16, 12, 4], [32, 3, 2], [64, 3, 2], [64, 3, 2]]
-head = "gap_linear"       # media globale + strato lineare
-alphas = [1.0, 0.5, 0.25]
-teacher_alpha = 1.0
 
-[variants]
-origins = ["scratch", "pruned", "distilled"]   # per ogni alpha < 1
-precisions = ["fp32", "int8"]                  # incrociate con tutto
-pruning = { criterion = "l1_channel", finetune = true }
-ptq = { weights = "per_channel_symmetric", activations_bits = 8, fold_bn = true, calibration = "source_train" }
-
-[distillation]
-method = "entropy4"                       # regole di kd_agentic_ai/rules.py, senza ricerca
-compare_with_search = true                # addestra anche lo student con la ricerca JSA qui sotto
-
-[distillation.entropy4]                   # stessi nomi e valori di configs/cifar10.yaml
+[distillation.entropy4]
 entropy4_reliability_saturation = 0.75
 entropy_temperature_search_min = 1.0
 entropy_temperature_cap = 10.0
@@ -96,106 +26,14 @@ entropy_search_tolerance = 0.001
 entropy_search_max_iterations = 30
 entropy_min_span = 0.01
 
-[distillation.search]                     # flusso JSA 2026: sonda e raffinamento, solo per confronto
-capacity_gap = "param_reduction"
-entropy_grid = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
-temperature_range = [1.0, 50.0]
-table_from = "validation"                 # logit del teacher su cui si calcola la tabella
-probe_entropies = [0.25, 0.5, 0.75]
-probe_lambda = 1.0
-probe_epoch_fraction = 0.2
-refine_entropy_step = 0.1
-refine_lambdas = [0.5, 0.75, 1.0]
-repetitions = 3
-select_on = "validation"
-flat_surface_points = 1.0                 # sotto questa escursione: lambda = 1, entropia della sonda
-control_grid = { alpha = 0.25, lambdas = [0.0, 0.25, 0.5, 0.75, 1.0] }   # griglia completa, un caso
+[rung3]
+teacher_start = "adabn"
 
-[rung1]
-target_windows = 64       # finestre target senza etichette
-methods = ["adabn", "recal_every_conv", "recal_features"]
-# adabn: solo fp32; recal_features: l'unica possibile sul nodo con NPU
-
-[rung3]                   # ricetta fissa del gateway: versione 1; la versione 2 (commit 0eee9d4) resta come ablation
-teacher_start = "adabn"            # "best_on_labels" = versione 2: riallineato o no secondo le K etichette
-unlabelled = "node_pool"           # "adapt_block" = versione 2: tutto il blocco di adattamento
-keep_rung2_if_better = false       # colonna r3gK: resta il gradino 2 se sulle K etichette va meglio
-search_on_target_k = 5             # ricerca JSA rifatta sul target per gli student distillati; 0 = no
-
-[policy]                  # regola del ticket 27; le soglie si fissano nell'analisi, escludendo una coppia alla volta
-max_folds = 5             # stima a esclusione: turni al massimo (K=10 e 20 lasciano fuori 2 e 4 etichette per classe)
-recovery_margin_points = 5   # si sale se la stima sta oltre questo margine sotto la validazione del sorgente
-# Correzione del 2026-11-21, fatta DOPO aver visto il pilota (ticket 28 e 29): la seconda soglia
-# guarda il proxy di prima dell'intervento ("pre"); "post" e' la regola originale, tenuta per confronto.
-second_threshold_on = "pre"
-
-[rung4]                   # ticket 30 e 31: spazio di ricerca comune al pianificatore e alle baseline
-max_attempts = 3          # ricette addestrate per episodio
-first_layers = { k12s4 = [16, 12, 4], k64s8 = [16, 64, 8] }   # k12s4 e' quello di [model]; k64s8 ha la prima convoluzione su CPU (k64s4 no: 50 epoche hardware)
-kd = ["entropy4", "jsa_source", "entropy4_half_beta"]
-teacher_layers = ["head", "last_block", "all"]
-teacher_epochs = [10, 30]  # 30 = ricetta fissa del gradino 3
-labels_per_class = [5, 10, 20]
-origins = ["pruned", "distilled"]
-kd_choices_from = "pilot-55e90c8df89d"   # iperparametri JSA del sorgente: campagna da cui si leggono
-# variante sul nodo prima del drift e ricetta fissa del gradino 3, per classe di nodo
-deployed = { n6_cpu = "a0.5_distilled", n6_npu = "full" }
-precision = { n6_cpu = "fp32", n6_npu = "int8" }
-model = "claude-opus-5-5"
-effort = "low"            # deciso il 2026-11-22 (ticket 36), dopo la prova a 5 seed: scostamento dichiarato da "medium"
-repeat_episodes = 50      # episodi ripetuti 3 volte per misurare la variabilita' delle risposte
-repeats = 3
-
-[energy]                  # ticket 19 e 20, misurato il 2026-11-21 sulla STM32N6570-DK strumentata (V3PWR)
-# Configurazione del nodo: overdrive (PF4 alto, VDDCORE 0,89 V), CPU a 800 MHz, I-cache accesa.
-# Regola: a un'inferenza per finestra (1024 campioni a 12 kHz, 85,33 ms) l'inferenza non aggiunge
-# piu' del 10% alla potenza a riposo della classe. Budget = quota x riposo x periodo, sull'energia
-# netta per inferenza. Fissati dopo il pilota: le accuratezze per alpha erano gia' note.
-# Le misure a 200 MHz senza overdrive del mattino (CPU fuori specifica ST) sono nel ticket 20.
-idle_overhead_fraction = 0.10
-period_ms = 85.33
-esp32s3 = "non misurato"  # il nodo non esiste ancora
-
-[energy.n6_npu]           # backbone int8 sulla NPU a 1 GHz (RAM a 900 MHz), clock spenti fra le inferenze
-idle_mw = 66.2
-budget_net_uj = 564.9
-alpha = 1.0               # l'alpha piu' grande che rispetta il budget
-# per alpha: tempo ms (riaccensione dei clock compresa), potenza mW durante l'inferenza, energia netta uJ.
-# netta = (potenza durante l'inferenza - riposo) x tempo; misura diretta per alpha = 1.0: 36,1 uJ
-measured = { "1.0" = [0.280, 203.3, 38.4], "0.5" = [0.165, 191.5, 20.7], "0.25" = [0.112, 183.2, 13.1] }
-# primo strato a kernel 64 passo 8 (ticket 39, 2026-11-22, dev-mode): blob 0, convoluzione int8 sulla CPU con
-# D-cache accesa, blob principale; sei ripetizioni. Controllo k12s4 ad alpha = 1.0 nella stessa sessione: 44,8 uJ.
-measured_k64s8 = { "1.0" = [0.506, 207.3, 71.5], "0.5" = [0.252, 197.7, 33.1], "0.25" = [0.130, 188.6, 16.0] }
-# gradino 1 (ticket 32): accumulo sulle 64 finestre e calcolo della correzione delle feature, oltre le inferenze
-rung1_net_uj = { "1.0" = 55.7, "0.5" = 16.2, "0.25" = 7.9 }
-# scambio dei pesi (ticket 40): copia di blob e pesi int8 piu' CRC32, a clock della NPU accesi
-swap_net_uj = { "1.0" = 1510.8, "0.5" = 766.4, "0.25" = 556.4 }
-
-[energy.n6_cpu]           # nodo senza acceleratore: FP32 vettorizzato con Helium, D-cache accesa, NPU spenta
-idle_mw = 64.8
-budget_net_uj = 552.9
-alpha = 0.5               # alpha = 1.0 e' fuori per poco: 579 uJ contro 552,9
-# per alpha: tempo ms, energia lorda uJ, energia netta uJ
-measured = { "1.0" = [8.147, 1106.9, 579.3], "0.5" = [2.078, 278.7, 144.1], "0.25" = [0.746, 95.1, 46.8] }
-# primo strato a kernel 64 passo 8 (ticket 31), stessa configurazione e stessa sessione di misura del
-# controllo k12s4 ad alpha = 1.0 (582,0 uJ netti, contro 579,3 del mattino); riposo 64,53 mW
-measured_k64s8 = { "1.0" = [4.966, 668.2, 347.7], "0.5" = [1.386, 185.2, 95.8], "0.25" = [0.692, 86.7, 42.0] }
-# gradino 1 (ticket 32): riallineamento di ogni convoluzione, quattro passate sulle 64 finestre (1043, 306, 149 ms)
-rung1_net_uj = { "1.0" = 66122.5, "0.5" = 19171.3, "0.25" = 8242.0 }
-# scambio dei pesi (ticket 40): copia del modello FP32 intero piu' CRC32
-swap_net_uj = { "1.0" = 114.1, "0.5" = 28.6, "0.25" = 7.7 }
-
-[cost]                    # costi degli interventi visti dal nodo, per la tabella della scala completa
-# Gradino 2: misurato intero sul nodo con NPU nel ciclo chiuso del 2026-11-22 (ticket 46 e 47): 300 passi di Adam in burn,
-# 3,95 s, 80,0-80,3 mJ netti in due episodi; qui diviso per i passi. La stima precedente (un passo misurato x 300) era 87,6 mJ.
-rung2_step_net_uj = 267
-rung2_steps = 300
-# Byte di protocollo (ticket 14 e 40): contenuto + 32 B per frammento (intestazione e CRC del frame, intestazione
-# di ModelUpdate), frammenti da 15 640 B; verso il nodo. Calcolati dalle dimensioni reali, il messaggio non e' ancora nel firmware.
-update_bytes = { n6_cpu = { "1.0" = 83984, "0.5" = 22000, "0.25" = 6016 }, n6_npu = { "1.0" = 33936, "0.5" = 17448, "0.25" = 12676 } }
-# Dal nodo al gateway per i gradini 3 e 4: le 64 finestre del pool a 16 bit (le etichette viaggiano con loro). Calcolato.
-pool_upload_bytes = 131072
-
-[references]
-rung2_ceiling = "last_layer_all_target_labels"
-gateway = "full_fp32_finetune_target"
+[campaign]
+seeds = [0, 1, 2]
+dominant_fractions = [0.55, 0.85]
+target_windows = 64
+labels_per_class = 5
+student_steps = 200
+checkpoint_every = 10
+methods = ["sa-entropy-w", "sa-entropy-wo"]
