@@ -149,6 +149,7 @@ def table_task(args):
     n, C = len(RECIPES), len(P.CLASSES)
     col = {k: np.full((2, n), np.nan) for k in ("est", "vacc", "acc", "f1", "tacc", "beta", "tau")}
     estc, win = np.full((2, n, C), np.nan), np.zeros((2, n, len(yt)), dtype=bool)
+    tsrc = {}  # accuratezza sul test del teacher riaddestrato con sorgente, per primo strato e numero di etichette
     todo = [i for i, r in enumerate(RECIPES) if not SMOKE or (r["labels_per_class"] == K_MAIN and r["teacher_epochs"] == P.R3_EPOCHS and r["teacher_layers"] != "last_block")]
     for fl, tl, te, K in itertools.product(R4["first_layers"], R4["teacher_layers"], R4["teacher_epochs"], R4["labels_per_class"]):
         mine = [i for i in todo if (RECIPES[i]["first_layer"], RECIPES[i]["teacher_layers"], RECIPES[i]["teacher_epochs"], RECIPES[i]["labels_per_class"]) == (fl, tl, te, K)]
@@ -156,6 +157,9 @@ def table_task(args):
             continue
         P.FIRST = None if fl == BASE_FL else R4["first_layers"][fl]
         nets, (Xl, yl, pos) = fam[fl][6], labs[K]
+        if (tl, te) == ("all", P.R3_EPOCHS) and not SMOKE:
+            with torch.no_grad():
+                tsrc[f"teacher_src_acc_{fl}_K{K}"] = P.accuracy(P.adapt_src(nets["full"], D[0], D[1], xu, Xl, yl, seed)(Xt), yt)
         fits = [None] + list(range(1 if SMOKE else int(pos.max()) + 1))  # tutte le etichette, poi un turno escluso alla volta
         hit, tot = np.zeros((2, n, C)), np.zeros(C)
         for j in fits:
@@ -211,7 +215,7 @@ def table_task(args):
     with torch.no_grad():
         extra["gateway_ref"] = (ref(Xt).argmax(1) == yt).numpy()
     np.savez_compressed(out / f"table_{source}_s{seed}_{pair}.npz", win=np.packbits(win, axis=-1), n_test=len(yt), rec=t["test"][2],
-                        estc=estc, **col, **extra)
+                        estc=estc, **col, **extra, **tsrc)
     (out / f"ctx_{source}_s{seed}_{pair}.json").write_text(json.dumps({"ctx": ctx, "seconds": time.time() - t0, "recipes": len(todo)}))
     return source, seed, pair, time.time() - t0
 
@@ -410,10 +414,20 @@ def tool_defs(arm):
     return [dict(t, strict=True) for t in tools if not (arm == "llm_no_hw" and t["name"] == "compile")]
 
 
+KD_NOTES = {  # che cosa fa ogni valore, non quale conviene: le baseline non leggono testo
+    "none": "Only with alpha 1.0 and origin \"full\": the student is the teacher adapted on the target labels.",
+    "sa_wo": "Distillation from the teacher adapted on the target labels only; teacher_layers and teacher_epochs act on this teacher. "
+             "The distillation weight and temperature are set by rule from the teacher's entropy and the student's accuracy on the labels. "
+             "The student's loss also includes a small batch of labelled source windows.",
+    "sa_w": "Same distillation rule and student loss, but the teacher is retrained on source data together with the target labels. teacher_layers and teacher_epochs are ignored.",
+    "ce_src": "No teacher: the student is retrained on source data together with the target labels. teacher_layers and teacher_epochs are ignored."}
+assert set(KD_NOTES) == {"none", *R4["kd"]}
+
+
 def first_message(ep, arm, registry):
     space = {"first_layer": R4["first_layers"], "alpha": P.CFG["model"]["alphas"], "origin": R4["origins"], "kd": R4["kd"],
              "teacher_layers": R4["teacher_layers"], "teacher_epochs": R4["teacher_epochs"], "labels_per_class": R4["labels_per_class"]}
-    msg = {"drift": ep.summary(), "search_space": space, "max_attempts": R4["max_attempts"],
+    msg = {"drift": ep.summary(), "search_space": space, "kd_options": KD_NOTES, "max_attempts": R4["max_attempts"],
            "registry": [{k: e[k] for k in ("drift", "attempts", "chosen", "note")} for e in registry]}
     if arm != "llm_no_hw":
         E = P.CFG["energy"][ep.node]
