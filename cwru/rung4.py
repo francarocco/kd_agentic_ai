@@ -57,12 +57,12 @@ INDEX = {rid(r): i for i, r in enumerate(RECIPES)}
 
 
 def rung3_recipe(node):
-    """La ricetta fissa del gradino 3 e' un punto dello spazio: variante sul nodo, tutto il teacher, SA-Entropy4 senza sorgente."""
+    """La ricetta fissa del gradino 3 e' un punto dello spazio: variante sul nodo, tutto il teacher, SA-Entropy4 con sorgente."""
     name = R4["deployed"][node]
     r = dict(first_layer=BASE_FL, teacher_layers="all", teacher_epochs=P.R3_EPOCHS, labels_per_class=K_MAIN)
     if name == "full":
         return dict(r, alpha=1.0, origin="full", kd="none")
-    return dict(r, alpha=float(name.split("_")[0][1:]), origin=name.split("_")[1], kd="sa_wo")
+    return dict(r, alpha=float(name.split("_")[0][1:]), origin=name.split("_")[1], kd="sa_w")
 
 
 def energy(node, r):
@@ -329,8 +329,9 @@ def grid_points(ep):
     """Tre punti fissati prima: uno per leva principale (etichette, teacher, alpha), a partire dal gradino 3."""
     b = rung3_recipe(ep.node)
     lower = max((a for a in P.CFG["model"]["alphas"] if a < b["alpha"]), default=b["alpha"])
-    small = variant(b, alpha=lower, origin="distilled", kd="sa_wo")
-    return [INDEX[rid(r)] for r in (variant(b, labels_per_class=10), variant(b, teacher_layers="head"), small)]
+    small = variant(b, alpha=lower, origin="distilled", kd="sa_w")
+    other = variant(b, kd="sa_wo") if b["kd"] == "sa_w" else variant(b, teacher_layers="head")  # con sorgente gli strati del teacher non sono una leva
+    return [INDEX[rid(r)] for r in (variant(b, labels_per_class=10), other, small)]
 
 
 def features(ep, i):

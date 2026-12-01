@@ -665,15 +665,16 @@ def run_task(args):
             Xl, yl = xu[lab], yu[lab]
             teacher_t, acc_est, realigned = adapt_teacher(nets["full"], xg, Xl, yl, seed)
             r3[(K, "sa", "full")] = r3[(K, "e4", "full")] = r3[(K, "jsa", "full")] = teacher_t
+            teacher_s = adapt_src(nets["full"], D[0], D[1], xg, Xl, yl, seed)  # teacher della ricetta fissa: riaddestrato con sorgente
             for base_name, base_net in nets.items():
                 if base_name == "full":
                     continue
                 a = float(base_name.split("_")[0][1:])
                 sel = entropy4_select(teacher_t, a, xg, None, acc=acc_est)
                 r3_log[f"{pair}|K{K}|a{a}"] = dict(sel, teacher_accuracy_on_labels=acc_est, labels=len(yl), teacher_realigned=realigned)
-                sa = sa_select(teacher_t, base_net, xg, Xl, yl)  # ricetta fissa: SA-Entropy4, teacher senza sorgente
+                sa = sa_select(teacher_s, base_net, xg, Xl, yl)  # ricetta fissa: SA-Entropy4, teacher con sorgente
                 r3_log[f"{pair}|K{K}|a{a}|{base_name.split('_')[1]}|sa"] = {k: sa[k] for k in ("beta", "temperature", "r_t", "r_s")}
-                r3[(K, "sa", base_name)] = distill_src(base_net, teacher_t, D[0], D[1], xg, Xl, yl, sa["beta"], sa["temperature"], seed)
+                r3[(K, "sa", base_name)] = distill_src(base_net, teacher_s, D[0], D[1], xg, Xl, yl, sa["beta"], sa["temperature"], seed)
                 r3[(K, "e4", base_name)] = distill_on_target(base_net, teacher_t, xg, Xl, yl, sel["beta"], sel["temperature"], seed)
                 if K == R3["search_on_target_k"] and base_name.endswith("_distilled") and not SMOKE:
                     r3[(K, "jsat", base_name)], r3_log[f"{pair}|K{K}|a{a}|jsat"] = kd_search_target(base_net, teacher_t, xg, Xl, yl, seed)
@@ -702,10 +703,11 @@ def run_task(args):
                 tr = pos != j
                 tj, aj, _ = adapt_teacher(nets["full"], xg, Xl[tr], yl[tr], seed)
                 r3cv[(K, j, "full")] = tj
+                tsj = adapt_src(nets["full"], D[0], D[1], xg, Xl[tr], yl[tr], seed)
                 for base_name, base_net in nets.items():
                     if base_name != "full":
-                        sel = sa_select(tj, base_net, xg, Xl[tr], yl[tr])
-                        r3cv[(K, j, base_name)] = distill_src(base_net, tj, D[0], D[1], xg, Xl[tr], yl[tr], sel["beta"], sel["temperature"], seed)
+                        sel = sa_select(tsj, base_net, xg, Xl[tr], yl[tr])
+                        r3cv[(K, j, base_name)] = distill_src(base_net, tsj, D[0], D[1], xg, Xl[tr], yl[tr], sel["beta"], sel["temperature"], seed)
         for name, m in folded.items():
             base = name.rsplit("_", 1)[0]
             with torch.no_grad():

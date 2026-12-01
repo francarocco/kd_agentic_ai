@@ -26,7 +26,10 @@ class LadderTests(unittest.TestCase):
     def test_recipe_space(self):
         self.assertEqual(len(R.RECIPES), len(R.INDEX))
         fixed = R.rung3_recipe('n6_cpu')
-        self.assertEqual(fixed['kd'], 'sa_wo')
+        self.assertEqual(fixed['kd'], 'sa_w')
+        for node in R.R4['deployed']:  # i tre punti della griglia sono distinti e diversi dal gradino 3
+            g = R.grid_points(type('E', (), {'node': node}))
+            self.assertEqual(len(set(g + [R.INDEX[R.rid(R.rung3_recipe(node))]])), 4)
         self.assertIn(R.rid(fixed), R.INDEX)
         # con sorgente le leve del teacher senza sorgente non contano: stessa ricetta
         self.assertEqual(R.rid(dict(fixed, kd='sa_w', teacher_layers='head', teacher_epochs=10)), R.rid(dict(fixed, kd='sa_w')))
