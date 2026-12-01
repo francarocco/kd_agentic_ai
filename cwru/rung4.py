@@ -12,7 +12,7 @@ tabella, quindi ogni metodo vede gli stessi numeri e l'oracolo e' gratis. Uso, d
 
 Un episodio e' (sorgente, seme, coppia, classe di nodo). Uscite in runs/cwru/rung4-<hash>/.
 """
-import copy, hashlib, itertools, json, os, sys, time, zlib
+import copy, hashlib, itertools, json, os, sys, threading, time, zlib
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +34,8 @@ K_MAIN = P.CFG["labels"]["per_class_main"]
 MARGIN = P.CFG["policy"]["recovery_margin_points"] / 100
 COMPILE = json.loads((HERE / "rung4_compile.json").read_text())["cells"]
 SMOKE = False
+# dollari per token di claude-opus-5-5 (listino di novembre 2026): servono al tetto di spesa e al rapporto
+USD = {"input_tokens": 4e-6, "output_tokens": 20e-6, "cache_creation_input_tokens": 5e-6, "cache_read_input_tokens": 0.2e-6}
 
 
 def all_recipes():
@@ -445,6 +447,8 @@ class Planner:
     def __init__(self, out, client=None):
         self.dir, self.client, self.system = out / "llm", client, (HERE / "rung4_prompt.md").read_text()
         self.dir.mkdir(exist_ok=True)
+        # tetto sulla spesa nuova di questa esecuzione: le risposte gia' in cache non costano e non contano
+        self.spent, self.cap, self.lock = 0.0, float(os.environ.get("RUNG4_MAX_USD", 10)), threading.Lock()
 
     def call(self, params, rep):
         key = hashlib.sha256(json.dumps([params, rep], sort_keys=True).encode()).hexdigest()[:24]
@@ -453,17 +457,23 @@ class Planner:
             return json.loads(f.read_text())
         if self.client is None:
             raise RuntimeError("risposta non in cache e nessuna chiave: imposta ANTHROPIC_API_KEY")
+        if self.spent >= self.cap:  # SystemExit: non deve finire nel ramo "pianificatore saltato"
+            raise SystemExit(f"tetto di spesa raggiunto: {self.spent:.2f} dollari (RUNG4_MAX_USD={self.cap:g})")
         resp = self.client.messages.create(**params)  # nessun modello di ripiego: l'identita' del modello fa parte dell'esperimento
         rec = {"key": key, "date": datetime.now(timezone.utc).isoformat(), "model": resp.model, "effort": R4["effort"], "rep": rep,
                "stop_reason": resp.stop_reason, "usage": resp.usage.model_dump(exclude_none=True),
                "content": [b.model_dump(exclude_none=True) for b in resp.content], "request": params}
         f.write_text(json.dumps(rec))
+        with self.lock:
+            self.spent += sum(USD.get(k, 0) * v for k, v in rec["usage"].items() if isinstance(v, int))
         return rec
 
     def episode(self, ep, arm, registry, rep=0):
         env, usage, calls = Env(ep, hw=arm != "llm_no_hw"), {}, 0
         messages = [{"role": "user", "content": first_message(ep, arm, registry)}]
         base = dict(model=R4["model"], max_tokens=16000, system=self.system, tools=tool_defs(arm), output_config={"effort": R4["effort"]})
+        if arm != "llm_single_shot":  # cache del prompt: i turni successivi rileggono il primo messaggio; a colpo singolo sarebbe solo un sovrapprezzo
+            base["cache_control"] = {"type": "ephemeral"}
         note, status = "", "ok"
         for _ in range(4 * R4["max_attempts"] + 4):
             rec = self.call(dict(base, messages=messages), rep)
@@ -584,7 +594,7 @@ def plan(out):
             rows += [planner.episode(eps[i], "llm", reg, rep) for rep in range(1, R4["repeats"])]
     name = os.environ.get("RUNG4_EPISODES", "episodes.json")
     (out / name).write_text(json.dumps(rows, indent=1))
-    print("episodi:", len(eps), "righe:", len(rows), "->", out / name)
+    print("episodi:", len(eps), "righe:", len(rows), "->", out / name, f"; spesa nuova {planner.spent:.2f} dollari")
 
 
 def report(out):
@@ -611,8 +621,9 @@ def report(out):
         lines += [c + (f"{hp[m]:.3g}" if m in hp else "-") + " |" for m, c in cells.items()]
     llm = [r for r in allrows if "usage" in r]
     if llm:
-        tin, tout = sum(r["usage"].get("input_tokens", 0) for r in llm), sum(r["usage"].get("output_tokens", 0) for r in llm)
-        lines.append(f"\nChiamate all'LLM: {sum(r['calls'] for r in llm)}; token in ingresso {tin}, in uscita {tout}; stati: {dict(zip(*np.unique([r['status'] for r in llm], return_counts=True)))}")
+        tin = sum(r["usage"].get(k, 0) for r in llm for k in USD if k != "output_tokens")  # con la cache l'ingresso sta in tre voci
+        tout, usd = sum(r["usage"].get("output_tokens", 0) for r in llm), sum(USD[k] * r["usage"].get(k, 0) for r in llm for k in USD)
+        lines.append(f"\nChiamate all'LLM: {sum(r['calls'] for r in llm)}; token in ingresso {tin}, in uscita {tout}; {usd:.2f} dollari a listino; stati: {dict(zip(*np.unique([r['status'] for r in llm], return_counts=True)))}")
     txt = "\n".join(lines)
     (out / os.environ.get("RUNG4_EPISODES", "episodes.json").replace(".json", "-report.md")).write_text(txt)
     print(txt)

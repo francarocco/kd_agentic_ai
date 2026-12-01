@@ -40,6 +40,18 @@ class LadderTests(unittest.TestCase):
         self.assertAlmostEqual(h['c'], 0.06)
         self.assertAlmostEqual(h['b'], 0.06)  # monotona: non scende sotto il valore precedente
 
+    def test_spend_cap(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            pl = R.Planner(Path(d), R.FakeClient())
+            q = dict(messages=[{'role': 'user', 'content': '{"drift": {"rung3_recipe": {"first_layer": "k12s4", "alpha": 0.5}}}'}], tools=[{'name': 'finish'}])
+            pl.call(q, 0)
+            self.assertAlmostEqual(pl.spent, 24e-6)  # 1 token in ingresso e 1 in uscita
+            pl.cap = 0
+            pl.call(q, 0)  # gia' in cache: passa anche a tetto raggiunto
+            with self.assertRaises(SystemExit):
+                pl.call(q, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
