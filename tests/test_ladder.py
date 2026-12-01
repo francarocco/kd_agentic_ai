@@ -34,6 +34,12 @@ class LadderTests(unittest.TestCase):
         # con sorgente le leve del teacher senza sorgente non contano: stessa ricetta
         self.assertEqual(R.rid(dict(fixed, kd='sa_w', teacher_layers='head', teacher_epochs=10)), R.rid(dict(fixed, kd='sa_w')))
 
+    def test_holm(self):
+        h = L.holm({'a': 0.01, 'b': 0.04, 'c': 0.03})
+        self.assertAlmostEqual(h['a'], 0.03)
+        self.assertAlmostEqual(h['c'], 0.06)
+        self.assertAlmostEqual(h['b'], 0.06)  # monotona: non scende sotto il valore precedente
+
 
 if __name__ == '__main__':
     unittest.main()

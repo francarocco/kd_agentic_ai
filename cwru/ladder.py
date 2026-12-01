@@ -606,6 +606,15 @@ def adapt_src(net, Xs, ys, Xu, Xl, yl, seed):
     return m.train(False)
 
 
+def holm(pv):
+    """Valori p corretti con Holm; pv e' un dizionario nome -> p, la famiglia sono le sue voci."""
+    out, top = {}, 0.0
+    for j, (n, q) in enumerate(sorted(pv.items(), key=lambda t: t[1])):
+        top = max(top, min(1.0, (len(pv) - j) * q))
+        out[n] = top
+    return out
+
+
 def macro_f1(pred, y):
     f = []
     for c in range(len(CLASSES)):

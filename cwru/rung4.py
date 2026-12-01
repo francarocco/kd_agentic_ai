@@ -581,15 +581,19 @@ def report(out):
     lines = []
     for name, keep in (("tutti gli episodi", lambda r: True), ("episodi in cui la policy sale al gradino 4", lambda r: r["triggered"])):
         eps = [e for e, r in by["rung3"].items() if keep(r)]
-        lines += [f"\n## {name} ({len(eps)})\n", "| Metodo | Accuratezza | Recuperati | Etichette | Tentativi | Cambia ricetta | p contro gradino 3 |", "|---|---|---|---|---|---|---|"]
+        lines += [f"\n## {name} ({len(eps)})\n", "| Metodo | Accuratezza | Recuperati | Etichette | Tentativi | Cambia ricetta | p contro gradino 3 (Holm) |", "|---|---|---|---|---|---|---|"]
+        cells, pv = {}, {}
         for m in methods:
             rs = [by[m][e] for e in eps if e in by[m]]
             if not rs:
                 continue
             a, b = np.array([r["acc"] for r in rs]), np.array([by["rung3"][r["episode"]]["acc"] for r in rs])
-            p = wilcoxon(a, b).pvalue if len(rs) > 5 and np.any(a != b) else float("nan")
+            if len(rs) > 5 and np.any(a != b):
+                pv[m] = wilcoxon(a, b).pvalue
             rec = np.mean([r["acc"] >= r["ref_acc"] - P.CFG["criteria"]["recovery_gap_points"] / 100 for r in rs])
-            lines.append(f"| {m} | {a.mean() * 100:.1f} | {rec * 100:.0f}% | {np.mean([r['labels_chosen'] for r in rs]):.1f} | {np.mean([r['attempts'] for r in rs]):.1f} | {np.mean([not r['chosen_is_rung3'] for r in rs]) * 100:.0f}% | {p:.3f} |")
+            cells[m] = f"| {m} | {a.mean() * 100:.1f} | {rec * 100:.0f}% | {np.mean([r['labels_chosen'] for r in rs]):.1f} | {np.mean([r['attempts'] for r in rs]):.1f} | {np.mean([not r['chosen_is_rung3'] for r in rs]) * 100:.0f}% | "
+        hp = P.holm(pv)  # famiglia: i metodi di questa tabella contro il gradino 3
+        lines += [c + (f"{hp[m]:.3g}" if m in hp else "-") + " |" for m, c in cells.items()]
     llm = [r for r in allrows if "usage" in r]
     if llm:
         tin, tout = sum(r["usage"].get("input_tokens", 0) for r in llm), sum(r["usage"].get("output_tokens", 0) for r in llm)
