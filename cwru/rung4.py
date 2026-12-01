@@ -157,9 +157,10 @@ def table_task(args):
             continue
         P.FIRST = None if fl == BASE_FL else R4["first_layers"][fl]
         nets, (Xl, yl, pos) = fam[fl][6], labs[K]
-        if (tl, te) == ("all", P.R3_EPOCHS) and not SMOKE:
+        if (tl, te) == ("all", P.R3_EPOCHS):
+            ts = P.adapt_src(nets["full"], D[0], D[1], xu, Xl, yl, seed)
             with torch.no_grad():
-                tsrc[f"teacher_src_acc_{fl}_K{K}"] = P.accuracy(P.adapt_src(nets["full"], D[0], D[1], xu, Xl, yl, seed)(Xt), yt)
+                tsrc[f"teacher_src_acc_{fl}_K{K}"] = P.accuracy(ts(Xt), yt)
         fits = [None] + list(range(1 if SMOKE else int(pos.max()) + 1))  # tutte le etichette, poi un turno escluso alla volta
         hit, tot = np.zeros((2, n, C)), np.zeros(C)
         for j in fits:
