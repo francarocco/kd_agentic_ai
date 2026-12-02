@@ -18,8 +18,9 @@ from scipy.stats import wilcoxon
 ALPHA, K = 0.05, 5
 LADDER = {"No intervention": "shift_f1", "Rung 1": "r1_recal_feat_f1", f"Rung 2 (K={K})": f"r2K{K}_feat_f1",
           "Rung 3 SA-Entropy4": f"r3saK{K}_f1", "Rung 3 entropy4": f"r3e4K{K}_f1", "Rung 3 JSA": f"r3jsaK{K}_f1"}
-RUNG4 = {"rung3": "Rung 3", "fixed_recipe_20_labels": "Fixed, 20 labels", "grid": "Grid", "random": "Random",
-         "oracle_estimate": "Oracle (estimate)", "oracle_target_validation": "Oracle (validation)", "jsa_search_on_target": "JSA search"}
+RUNG4 = {"rung3": "Rung 3", "llm": "LLM planner", "fixed_recipe_20_labels": "Fixed, 20 labels", "grid": "Grid", "random": "Random",
+         "table": "Lookup table", "bayesian": "Bayesian", "oracle_estimate": "Oracle (estimate)", "oracle_target_validation": "Oracle (validation)",
+         "jsa_search_on_target": "JSA search"}
 
 
 def holm(p):
@@ -84,10 +85,10 @@ def main(pilot, rung4, out):
     grid([("All shifts", M)] + [(p, M[rows["pair"] == p]) for p in sorted(rows["pair"].unique())], out / "significance_ladder",
          f"Ladder on CWRU, macro-F1, K={K}, compressed variants: paired effect size, Holm-adjusted Wilcoxon")
     ep = pd.DataFrame(json.loads((rung4 / "episodes.json").read_text()))
-    ep = ep[ep["method"].isin(RUNG4) & (ep.get("rep", 0) == 0)]
+    ep = ep[ep["method"].isin(RUNG4) & (ep["rep"].fillna(0) == 0 if "rep" in ep else True)]
     A = ep.pivot(index="episode", columns="method", values="acc").rename(columns=RUNG4) * 100
     trig = ep[ep["method"] == "rung3"].set_index("episode")["triggered"]
-    grid([("All episodes", A), ("Episodes escalated to rung 4", A[trig.reindex(A.index).to_numpy()])], out / "significance_rung4",
+    grid([("All episodes", A), ("Episodes below target after rung 3", A[trig.reindex(A.index).to_numpy()])], out / "significance_rung4",
          "Rung-4 baselines on CWRU, accuracy: paired effect size, Holm-adjusted Wilcoxon")
 
 
