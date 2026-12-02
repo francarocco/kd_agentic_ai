@@ -346,7 +346,8 @@ if "est_K5_r3" in rows[0]:
         n, g = next((n, g) for n, g in c if r[f"{n}_vacc"] >= top - 0.01)
         return n, g, g >= 2, False
 
-    prm = np.random.default_rng(0).permutation(len(rows))
+    from scipy.stats import wilcoxon
+    prm, PV = np.random.default_rng(0).permutation(len(rows)), {}  # PV: policy contro casuale a pari costo (differenza, p per riga, p per seed)
     for x, where in (("conv", "nodi senza NPU: riallineamento di ogni convoluzione"), ("feat", "nodo con NPU: riallineamento delle sole feature")):
         P(f"\nPolicy, {where}. Recuperate = righe con divario dal riferimento entro {REC} punti (per riga, descrittivo).\n")
         P("| K | Regola | Accuratezza | Recuperate | Gradino pagato medio | Chiede etichette | Arriva al gateway | Chiede il gradino 4 |\n|---|---|---|---|---|---|---|---|")
@@ -357,11 +358,14 @@ if "est_K5_r3" in rows[0]:
                      ("sempre gradino 1", [(byrung(1), 1, False, False)] * len(rows)), ("sempre gradino 2", [(byrung(2), 2, True, False)] * len(rows)),
                      ("sempre gradino 3", [(byrung(3), 3, True, False)] * len(rows)), ("oracolo sulla validazione", [oracle(r, K, x) for r in rows]),
                      ("casuale a pari costo", [(byrung(pol[j][1]), pol[j][1], pol[j][1] >= 2, False) for j in prm])]
+            accs = {}
             for name, dec in rules:
-                acc = np.array([r[f"{d[0]}_acc"] for r, d in zip(rows, dec)])
+                acc = accs[name] = np.array([r[f"{d[0]}_acc"] for r, d in zip(rows, dec)])
                 rec = np.mean([100 * (r["gateway_ref_acc"] - a) <= REC for r, a in zip(rows, acc)])
                 P(f"| {K} | {name} | {100 * acc.mean():.1f} | {100 * rec:.0f}% | {np.mean([d[1] for d in dec]):.2f} | {100 * np.mean([d[2] for d in dec]):.0f}% | "
                   f"{100 * np.mean([d[1] == 3 for d in dec]):.0f}% | {100 * np.mean([d[3] for d in dec]):.0f}% |")
+            dd = accs["policy"] - accs["casuale a pari costo"]
+            PV[(x, K)] = (100 * dd.mean(), wilcoxon(dd).pvalue, wilcoxon([dd[[r["seed"] == s for r in rows]].mean() for s in seeds]).pvalue)
         K = KM
         P(f"\nPer coppia, K = {K}: gradino pagato medio dalla policy e accuratezza (policy / sempre gradino 3).\n")
         P("| Coppia | Gradino pagato | Chiede il gradino 4 | Accuratezza policy | Accuratezza gradino 3 |\n|---|---|---|---|---|")
@@ -370,6 +374,15 @@ if "est_K5_r3" in rows[0]:
             d = [policy(r, K, x) for r in Rp]
             P(f"| {p} | {np.mean([q[1] for q in d]):.2f} | {100 * np.mean([q[3] for q in d]):.0f}% | "
               f"{100 * np.mean([r[q[0] + '_acc'] for r, q in zip(Rp, d)]):.1f} | {100 * np.mean([r[f'r3saK{K}_acc'] for r in Rp]):.1f} |")
+    # Holm sui confronti (classe di nodo x K): il p corretto e' il massimo cumulato di (m - rango) * p
+    def holm_col(i):
+        o = sorted(PV, key=lambda k: PV[k][i])
+        return dict(zip(o, np.minimum(1, np.maximum.accumulate([(len(o) - j) * PV[k][i] for j, k in enumerate(o)]))))
+    hr, hs = holm_col(1), holm_col(2)
+    P("\nPolicy contro casuale a pari costo: differenza di accuratezza in punti, Wilcoxon appaiato per riga e sulle medie dei seed, corretto con Holm.\n")
+    P("| Riallineamento | K | Differenza | p per riga | p sulle medie dei seed |\n|---|---|---|---|---|")
+    for k in PV:
+        P(f"| {k[0]} | {k[1]} | {PV[k][0]:+.1f} | {hr[k]:.3g} | {hs[k]:.3g} |")
 
 if any(k[1].endswith("|stat") for k in W) and "est_K5_r3" in rows[0]:
     from zlib import crc32
