@@ -85,7 +85,10 @@ def main(pilot, rung4, out):
     ds = pilot.parent.name  # runs/<dataset>/pilot-<hash>
     cols = {k: v for k, v in LADDER.items() if v in rows}  # le campagne piu' vecchie non hanno tutte le ricette del gradino 3
     M = rows[list(cols.values())].rename(columns={v: k for k, v in cols.items()}) * 100
-    grid([("All shifts", M)] + [(p, M[rows["pair"] == p]) for p in sorted(rows["pair"].unique())], out / ("significance_ladder" + ("" if ds == "cwru" else f"_{ds}")),
+    # un pannello per modalita' di funzionamento (operating_modes.json), non per coppia di shift
+    modes = json.loads((Path(__file__).parent / "operating_modes.json").read_text())
+    inm = lambda spec: rows["pair"].str.startswith(spec) if isinstance(spec, str) else rows["pair"].isin(spec)
+    grid([("All shifts", M)] + [(m, M[inm(d[ds])]) for m, d in modes.items() if ds in d], out / ("significance_ladder" + ("" if ds == "cwru" else f"_{ds}")),
          f"Ladder on {dict(cwru='CWRU', paderborn='Paderborn', hust='HUST').get(ds, ds)}, macro-F1, K={K}, compressed variants: paired effect size, Holm-adjusted Wilcoxon")
     if not (rung4 / "episodes.json").exists():
         return

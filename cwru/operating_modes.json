@@ -1,0 +1,7 @@
+{
+ "Operating point": {"cwru": ["load_1to3", "load_3to1"], "paderborn": "regime_", "hust": ["load_0to400", "load_400to0"]},
+ "Bearing replaced": {"cwru": ["other_bearing_7"], "paderborn": ["unseen_bearing"], "hust": ["model_AtoB", "model_BtoA"]},
+ "Different damage": {"cwru": ["severity_21to7", "severity_7to21"], "paderborn": ["origin_artificial2real"]},
+ "Sensor noise": {"cwru": ["noise_snr_db_6", "noise_snr_db_0"], "paderborn": ["noise_snr_db_6", "noise_snr_db_0"], "hust": ["noise_snr_db_6", "noise_snr_db_0"]},
+ "Sensor resampling": {"cwru": ["resample_hz_8000"], "paderborn": ["resample_hz_8000"], "hust": ["resample_hz_8000"]}
+}
