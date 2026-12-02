@@ -2,7 +2,8 @@
 colore = dimensione dell'effetto appaiata d_z (blu: il metodo di riga e' migliore), testo = esito dopo Holm.
 Differenza dichiarata: il test e' Wilcoxon appaiato (regola del paper), non il t-test appaiato.
 
-uso: python3 cwru/significance_heatmap.py runs/cwru/pilot-<hash> runs/cwru/rung4-<hash> <cartella figure>"""
+uso: python3 cwru/significance_heatmap.py runs/<dataset>/pilot-<hash> runs/cwru/rung4-<hash> <cartella figure>
+Per Paderborn e HUST il gradino 4 non esiste: al posto della cartella rung4 si passa "-". I file prendono il nome del dataset."""
 import glob, json, sys
 from itertools import combinations
 from pathlib import Path
@@ -81,9 +82,13 @@ def main(pilot, rung4, out):
     out.mkdir(parents=True, exist_ok=True)
     rows = pd.DataFrame([r for f in sorted(glob.glob(str(pilot / "rows_*.json"))) for r in json.loads(Path(f).read_text())])
     rows = rows[~rows["variant"].str.startswith("full")]  # per alpha = 1 le tre ricette del gradino 3 coincidono
-    M = rows[list(LADDER.values())].rename(columns={v: k for k, v in LADDER.items()}) * 100
-    grid([("All shifts", M)] + [(p, M[rows["pair"] == p]) for p in sorted(rows["pair"].unique())], out / "significance_ladder",
-         f"Ladder on CWRU, macro-F1, K={K}, compressed variants: paired effect size, Holm-adjusted Wilcoxon")
+    ds = pilot.parent.name  # runs/<dataset>/pilot-<hash>
+    cols = {k: v for k, v in LADDER.items() if v in rows}  # le campagne piu' vecchie non hanno tutte le ricette del gradino 3
+    M = rows[list(cols.values())].rename(columns={v: k for k, v in cols.items()}) * 100
+    grid([("All shifts", M)] + [(p, M[rows["pair"] == p]) for p in sorted(rows["pair"].unique())], out / ("significance_ladder" + ("" if ds == "cwru" else f"_{ds}")),
+         f"Ladder on {dict(cwru='CWRU', paderborn='Paderborn', hust='HUST').get(ds, ds)}, macro-F1, K={K}, compressed variants: paired effect size, Holm-adjusted Wilcoxon")
+    if not (rung4 / "episodes.json").exists():
+        return
     ep = pd.DataFrame(json.loads((rung4 / "episodes.json").read_text()))
     ep = ep[ep["method"].isin(RUNG4) & (ep["rep"].fillna(0) == 0 if "rep" in ep else True)]
     A = ep.pivot(index="episode", columns="method", values="acc").rename(columns=RUNG4) * 100
