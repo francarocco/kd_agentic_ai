@@ -123,19 +123,24 @@ def perturb(x, kind, level, rng, full_scale):
     return x
 
 
-def build(recs, parts, stride_for, rng, pert=None, full_scale=1.0):
+def build(recs, parts, stride_for, rng, pert=None, full_scale=1.0, *, paths=False, adaptation_only=False):
     """parts: funzione (riga) -> {nome partizione: nome blocco | (frazione inizio, frazione fine)}."""
     out = {}
     for row, ch in recs:
         x = signal(row, ch)
         for part, blk in parts(row).items():
             lo, hi = blocks(len(x))[blk] if isinstance(blk, str) else (int(len(x) * blk[0]), int(len(x) * blk[1]))
+            if adaptation_only and part == "test":
+                # Preserve the ladder's RNG sequence for subsequent adaptation recordings.
+                if pert and pert[0] == "noise_snr_db":
+                    rng.standard_normal(hi - lo)
+                continue
             seg = x[lo:hi]
             if pert:
                 seg = perturb(seg, pert[0], pert[1], rng, full_scale)
             w = windows(seg, stride_for(part))
             X, y, r = out.setdefault(part, ([], [], []))
-            X.append(w); y.append(np.full(len(w), CLASSES.index(row["cls"]))); r.append(np.full(len(w), int(row["file_id"])))
+            X.append(w); y.append(np.full(len(w), CLASSES.index(row["cls"]))); r.append(np.full(len(w), row["path"] if paths else int(row["file_id"])))
     res = {}
     for part, (X, y, r) in out.items():
         X, y, r = np.concatenate(X), np.concatenate(y), np.concatenate(r)
@@ -188,10 +193,9 @@ def source_data(source, seed):
     return recs, d, mu, sd, fs
 
 
-def target_data(source_recs, spec, pert, seed, full_scale):
+def target_partitions(source_recs, spec, seed):
     """File mai visti dal sorgente: meta' per adattare, meta' per il test. File condivisi: il blocco
     di validazione per adattare e il blocco di test per il test, mai gli istanti di addestramento."""
-    rng = np.random.default_rng(1000 + seed)
     seen = {r["path"] for r, _ in source_recs}
     gap = CFG["data"]["split_gap_windows"] * WIN
 
@@ -201,7 +205,12 @@ def target_data(source_recs, spec, pert, seed, full_scale):
         n = len(signal(row, "DE"))
         return {"adapt": (0.0, 0.5), "test": (0.5 + gap / n, 1.0)}
 
-    return build(recordings(spec), parts, lambda p: WIN, rng, pert, full_scale)
+    return recordings(spec), parts
+
+
+def target_data(source_recs, spec, pert, seed, full_scale):
+    recs, parts = target_partitions(source_recs, spec, seed)
+    return build(recs, parts, lambda p: WIN, np.random.default_rng(1000 + seed), pert, full_scale)
 
 
 # ───────────────────────────── modello ─────────────────────────────
@@ -571,13 +580,15 @@ def sa_select(teacher, student, Xp, Xl, yl):
     return dict(sel, beta=rt * (1 - rs), r_t=rt, r_s=rs)
 
 
-def distill_src(student, teacher, Xs, ys, Xp, Xl, yl, beta, tau, seed):
+def distill_src(student, teacher, Xs, ys, Xp, Xl, yl, beta, tau, seed, *, standardize=False):
     """Student SA-Entropy4: cross-entropy su etichette target e finestre sorgente, divergenza dal teacher sul pool."""
+    from sa_entropy import kd_kl
+
     m = copy.deepcopy(student)
     opt = torch.optim.Adam(m.parameters(), lr=LR)
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
-        zt = teacher(Xp)
+        zt = teacher(Xp) if teacher is not None else None
     m.train(True)
     perm = torch.zeros(0, dtype=torch.long)
     for _ in range(4 if SMOKE else R3["student_steps"]):
@@ -585,8 +596,11 @@ def distill_src(student, teacher, Xs, ys, Xp, Xl, yl, beta, tau, seed):
             perm = torch.randperm(len(Xp), generator=g)
         b, perm, bs = perm[:32], perm[32:], torch.randint(len(Xs), (R3["source_batch"],), generator=g)
         out = m(torch.cat([Xp[b], Xl, Xs[bs]]))
-        ld = F.kl_div(F.log_softmax(out[:len(b)] / tau, 1), F.softmax(zt[b] / tau, 1), reduction="batchmean") * tau * tau
-        loss = (1 - beta) * F.cross_entropy(out[len(b):], torch.cat([yl, ys[bs]])) + beta * ld
+        ce = F.cross_entropy(out[len(b):], torch.cat([yl, ys[bs]]))
+        loss = ce
+        if zt is not None:
+            kd = kd_kl(out[:len(b)], zt[b], tau, standardize) * tau * tau
+            loss = (1 - beta) * ce + beta * kd
         opt.zero_grad(); loss.backward(); opt.step()
     return m.train(False)
 
@@ -625,9 +639,9 @@ def macro_f1(pred, y):
 
 # ───────────────────────────── esecuzione ─────────────────────────────
 
-def variants_for(source, seed, choices):
+def variants_for(source, seed, choices, *, prepared=None):
     """Addestra le reti FP32 di un regime sorgente; l'int8 si ricava dopo, senza addestramento."""
-    recs, d, mu, sd, fs = source_data(source, seed)
+    recs, d, mu, sd, fs = source_data(source, seed) if prepared is None else prepared
     D = (tens(d["train"][0], mu, sd), torch.from_numpy(d["train"][1]), tens(d["val"][0], mu, sd), torch.from_numpy(d["val"][1]))
     torch.manual_seed(seed)
     full = Net(1.0); train(full, *D, seed)

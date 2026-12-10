@@ -8,12 +8,7 @@ import glob, json, sys
 from itertools import combinations
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
-import seaborn as sns
 from scipy.stats import wilcoxon
 
 ALPHA, K = 0.05, 5
@@ -25,6 +20,8 @@ RUNG4 = {"rung3": "Rung 3", "llm": "LLM planner", "fixed_recipe_20_labels": "Fix
 
 
 def holm(p):
+    import pandas as pd
+
     p = pd.Series(p, dtype=float)
     out, top = pd.Series(np.nan, index=p.index), 0.0
     for j, (i, q) in enumerate(p.dropna().sort_values(kind="mergesort").items()):
@@ -33,18 +30,28 @@ def holm(p):
     return out
 
 
+def paired_effect(d):
+    sd = d.std(ddof=1) if len(d) > 1 else 0.0
+    effect = d.mean() / sd if sd > 0 else None
+    p = float(wilcoxon(d).pvalue) if len(d) > 5 and np.any(d != 0) else None
+    return effect, p
+
+
 def panel(ax, M, title):
     """M: righe = osservazioni appaiate, colonne = metodi, valori piu' alti = meglio. Famiglia di Holm: il pannello."""
+    import pandas as pd
+    import seaborn as sns
+
     order = M.mean().sort_values(ascending=False).index.tolist()
     eff, lab = pd.DataFrame(0.0, index=order, columns=order), pd.DataFrame("", index=order, columns=order)
     pairs = list(combinations(order, 2))
     raw = {}
     for a, b in pairs:
         d = (M[b] - M[a]).dropna().to_numpy()  # come nello script di Franca: negativo = a migliore
-        sd = d.std(ddof=1) if len(d) > 1 else 0.0
-        eff.loc[a, b] = d.mean() / sd if sd > 0 else 0.0
+        effect, p = paired_effect(d)
+        eff.loc[a, b] = effect if effect is not None else 0.0
         eff.loc[b, a] = -eff.loc[a, b]
-        raw[(a, b)] = wilcoxon(d).pvalue if len(d) > 5 and np.any(d != 0) else np.nan
+        raw[(a, b)] = p if p is not None else np.nan
     adj = holm(raw)
     for a, b in pairs:
         lab.loc[a, b] = lab.loc[b, a] = "✓" if adj[(a, b)] < ALPHA else "x"
@@ -62,6 +69,11 @@ def panel(ax, M, title):
 
 
 def grid(panels, path, title):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+
     cols = min(3, len(panels))
     rows = -(-len(panels) // cols)
     fig, axes = plt.subplots(rows, cols, figsize=(6.2 * cols, 5.2 * rows), squeeze=False)
@@ -79,6 +91,8 @@ def grid(panels, path, title):
 
 
 def main(pilot, rung4, out):
+    import pandas as pd
+
     out.mkdir(parents=True, exist_ok=True)
     rows = pd.DataFrame([r for f in sorted(glob.glob(str(pilot / "rows_*.json"))) for r in json.loads(Path(f).read_text())])
     rows = rows[~rows["variant"].str.startswith("full")]  # per alpha = 1 le tre ricette del gradino 3 coincidono

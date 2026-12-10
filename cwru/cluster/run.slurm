@@ -38,7 +38,9 @@ case "$RUNTIME" in
         [[ -f "$REPO/cwru/labelshift.py" ]] || { echo "Missing repository: $REPO; set IOTJ_REPO." >&2; exit 1; }
         [[ -f "$IMAGE" ]] || { echo "Missing existing Apptainer image: $IMAGE; set IOTJ_IMAGE or use IOTJ_RUNTIME=conda." >&2; exit 1; }
         BIND=(--bind "$R:$R")
-        for path in "$REPO" "$(dirname "$IMAGE")" "$CWRU_DATA" "${EXTRA_ROOT:-}" "${UDTL_DIR:+$(dirname "$UDTL_DIR")}"; do
+        EXTRA_BIND=${EXTRA_ROOT:-}
+        if [[ "${SCRIPT:-}" == ladder_kd.py && -n "$EXTRA_BIND" ]]; then EXTRA_BIND=$(dirname "$EXTRA_BIND"); fi
+        for path in "$REPO" "$(dirname "$IMAGE")" "$CWRU_DATA" "$EXTRA_BIND" "${UDTL_DIR:+$(dirname "$UDTL_DIR")}"; do
             if [[ -n "$path" && -d "$path" ]]; then
                 BIND+=(--bind "$path:$path")
             fi
@@ -49,7 +51,7 @@ case "$RUNTIME" in
 esac
 echo "runtime $RUNTIME nodo $(hostname) cpu $SLURM_CPUS_PER_TASK commit $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo ?)"
 case "${SCRIPT:-labelshift.py}" in
-    labelshift.py|analyze.py) exec "${RUN[@]}" "cwru/${SCRIPT:-labelshift.py}" "$@" ;;
+    labelshift.py|analyze.py|ladder_kd.py) exec "${RUN[@]}" "cwru/${SCRIPT:-labelshift.py}" "$@" ;;
     prepare_data.py) for command in "$@"; do "${RUN[@]}" cwru/prepare_data.py "$command"; done ;;
     *) echo "Unknown entry point: $SCRIPT" >&2; exit 2 ;;
 esac

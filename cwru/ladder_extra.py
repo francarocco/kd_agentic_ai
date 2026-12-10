@@ -162,22 +162,26 @@ def source_data(source, seed):
     return recs, d, mu, sd, float(np.abs(d["train"][0]).max())
 
 
-def target_data(source_recs, spec, pert, seed, full_scale):
+def target_partitions(source_recs, spec, seed):
     """Paderborn: misure disgiunte fra adattamento e valutazione. HUST: file mai visti dal sorgente,
     prima meta' per adattare e seconda per il test, come su CWRU."""
-    rng = np.random.default_rng(1000 + seed)
     recs = [(r, None) for r in select(spec, seed, {r["bearing_id"] for r, _ in source_recs})]
     if spec.get("same"):  # stessi file: validazione per adattare, test per valutare, mai l'addestramento
         m = D.get("source_measures")
         parts = by_measure({"adapt": m["val"], "test": m["test"]}) if m else (lambda r: {"adapt": "val", "test": "test"})
-        return P.build(recs, parts, lambda p: P.WIN, rng, pert, full_scale)
+        return recs, parts
     assert not {r["path"] for r, _ in recs} & {r["path"] for r, _ in source_recs}
     if NAME == "paderborn":
         parts = by_measure(D["target_measures"])
     else:
         gap = D["split_gap_windows"] * P.WIN
         parts = lambda r: {"adapt": (0.0, 0.5), "test": (0.5 + gap / r["n_samples"], 1.0)}
-    return P.build(recs, parts, lambda p: P.WIN, rng)
+    return recs, parts
+
+
+def target_data(source_recs, spec, pert, seed, full_scale):
+    recs, parts = target_partitions(source_recs, spec, seed)
+    return P.build(recs, parts, lambda p: P.WIN, np.random.default_rng(1000 + seed), pert, full_scale)
 
 
 def out_dir():
@@ -223,6 +227,7 @@ def smoke():
 P.SOURCES.clear()
 P.SOURCES.update(sources())
 P.signal, P.pairs_for, P.source_data, P.target_data, P.out_dir = signal, pairs_for, source_data, target_data, out_dir
+P.target_partitions = target_partitions
 
 if __name__ == "__main__":
     cmd = sys.argv[1]

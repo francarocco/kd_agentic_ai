@@ -75,12 +75,24 @@ def select(logits,teacher_accuracy,student_accuracy,capacity_ratio):
     return dict(choice,beta=rt*(1-rs),r_t=rt,r_s=rs,A_t=teacher_accuracy,A_s=student_accuracy,capacity_ratio=capacity_ratio)
 
 
+def kd_kl(student_logits, teacher_logits, temperature, standardize=False):
+    if standardize:
+        # Sun et al., CVPR 2024, official KD.py: sample standard deviation over classes.
+        def standardize_logits(logits):
+            return (logits - logits.mean(dim=-1, keepdim=True)) / (logits.std(dim=-1, keepdim=True) + 1e-7)
+
+        student_logits = standardize_logits(student_logits)
+        teacher_logits = standardize_logits(teacher_logits)
+    return F.kl_div(F.log_softmax(student_logits / temperature, 1),
+                    F.softmax(teacher_logits / temperature, 1), reduction='batchmean')
+
+
 def objective(out,n_pool,labels,teacher_logits,choice):
     ce=F.cross_entropy(out[n_pool:],labels);beta=choice['beta'];tau=choice.get('temperature')
     if teacher_logits is None:
         if beta!=0:raise ValueError('CE-only control has nonzero beta')
         return ce,dict(ce=float(ce.detach()),kl=None,kd_target=None,weighted_ce=float(ce.detach()),weighted_kd=0.)
-    kl=F.kl_div(F.log_softmax(out[:n_pool]/tau,1),F.softmax(teacher_logits/tau,1),reduction='batchmean');kd=kl*tau*tau
+    kl=kd_kl(out[:n_pool],teacher_logits,tau);kd=kl*tau*tau
     loss=(1-beta)*ce+beta*kd
     return loss,dict(ce=float(ce.detach()),kl=float(kl.detach()),kd_target=float(kd.detach()),weighted_ce=float(((1-beta)*ce).detach()),weighted_kd=float((beta*kd).detach()))
 
