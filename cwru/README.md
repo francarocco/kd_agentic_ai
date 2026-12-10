@@ -83,7 +83,18 @@ Reports use complete matched cells within seed and paired seed intersections, wi
 
 ## Offline KD baselines for the ladder
 
-Run `bash cwru/cluster/submit_ladder_kd.sh` from the cluster checkout with the existing Apptainer image and datasets. The launcher uses the ladder campaign seeds and schedules preparation, tuning, selection, held-out evaluation and reporting through Slurm dependencies. It uses `CWRU_ROOT`, `HUST_ROOT` and `PADERBORN_ROOT` when set. Every submission writes to a fresh `runs/ladder-kd/` directory. Source and teacher checkpoints produced by the campaign are reused when their input identities match.
+From the cluster checkout, use the same runtime and dataset paths as your SA-entropy campaign. For Conda, `KD_CONDA_ENV` accepts either an environment name or its absolute path. Set `KD_CONDA_SH` if your cluster uses a different Conda setup script.
+
+```bash
+export IOTJ_RUNTIME=conda
+export KD_CONDA_ENV=kd_pytorch
+bash cwru/cluster/submit_ladder_kd.sh --check
+bash cwru/cluster/submit_ladder_kd.sh
+```
+
+For Apptainer, set `IOTJ_RUNTIME=apptainer`, `IOTJ_ROOT` and `IOTJ_IMAGE` to your existing setup and run the same two launcher commands. The defaults are `$HOME/iotj` and `$IOTJ_ROOT/images/iotj-0.1.sif`. Set `CWRU_ROOT`, `HUST_ROOT` and `PADERBORN_ROOT` if the datasets live outside the checkout's `data/` directory or `$IOTJ_ROOT/data/`. The launcher expects the existing CWRU manifest and either the prepared HUST and Paderborn caches or their extracted recording directories. The `--check` option verifies local paths and prints settings without submitting jobs. Runtime imports are checked on the allocated compute nodes.
+
+The launcher uses all ladder campaign seeds and schedules preparation, tuning, selection, held-out evaluation and reporting through Slurm dependencies. It uses the compute-node resource limits so a login shell's virtual-memory limit does not affect PyTorch on the nodes. Slurm still enforces the requested allocation. Every submission writes to a fresh `runs/ladder-kd/` directory. Source and teacher checkpoints produced by the campaign are reused when their input identities match.
 
 `vanilla_w`, `vanilla_wo`, `logit_std_w` and `logit_std_wo` change the target KD objective and freeze one `(T, beta)` per dataset, held-out shift group and teacher policy. All four use the same source replay, 5-shot target labels and 200 optimizer updates as the matched SA students. The comparison includes Rung 2 with feature realignment, ladder Entropy4, both SA teacher policies, source JSA, target JSA where defined, and pooled CE on the same batches. Both FP32 and simulated INT8 compressed students are scored using the ladder's folding and calibration.
 
